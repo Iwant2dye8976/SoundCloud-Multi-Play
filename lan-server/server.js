@@ -1,6 +1,8 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -277,12 +279,114 @@ function acceptUpgrade(req, socket) {
   return true;
 }
 
+function derLen(len) {
+  if (len < 128) return Buffer.from([len]);
+  const bytes = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTag(tag, content) {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.concat(content);
+  return Buffer.concat([Buffer.from([tag]), derLen(buf.length), buf]);
+}
+
+function derInt(buf) {
+  const padded = buf[0] & 0x80 ? Buffer.concat([Buffer.from([0]), buf]) : buf;
+  return derTag(0x02, padded);
+}
+
+function derOid(oid) {
+  const parts = oid.split('.').map(Number);
+  const out = [parts[0] * 40 + parts[1]];
+  for (let i = 2; i < parts.length; i++) {
+    let v = parts[i];
+    const enc = [v & 0x7f];
+    while (v >= 128) {
+      v >>= 7;
+      enc.unshift((v & 0x7f) | 0x80);
+    }
+    out.push(...enc);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+
+function derUtcTime(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const str = String(date.getUTCFullYear()).slice(-2)
+    + pad(date.getUTCMonth() + 1)
+    + pad(date.getUTCDate())
+    + pad(date.getUTCHours())
+    + pad(date.getUTCMinutes())
+    + pad(date.getUTCSeconds())
+    + 'Z';
+  return derTag(0x17, Buffer.from(str, 'ascii'));
+}
+
+function createSelfSignedCert(lanIp) {
+  const safeIp = net.isIPv4(lanIp) ? lanIp : '127.0.0.1';
+  const cachePath = path.join(os.tmpdir(), `sc-multiplay-tls-${safeIp}.json`);
+  try {
+    const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (cached?.key && cached?.cert && Number(cached.expiresAt) - Date.now() > 30 * 86400 * 1000) {
+      return { key: cached.key, cert: cached.cert };
+    }
+  } catch {
+    // Generate fresh certificate
+  }
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const algId = derTag(0x30, [derOid('1.2.840.10045.4.3.2')]);
+  const subject = derTag(0x30, [derTag(0x31, [derTag(0x30, [derOid('2.5.4.3'), derTag(0x0c, Buffer.from('SoundCloud Multi-Play'))])])]);
+  const now = new Date();
+  const expires = new Date(now.getTime() + 365 * 86400 * 1000);
+  const validity = derTag(0x30, [derUtcTime(now), derUtcTime(expires)]);
+
+  const sanEntries = [
+    derTag(0x87, Buffer.from(safeIp.split('.').map(Number))),
+    derTag(0x82, Buffer.from('localhost', 'ascii'))
+  ];
+  if (safeIp !== '127.0.0.1') {
+    sanEntries.push(derTag(0x87, Buffer.from([127, 0, 0, 1])));
+  }
+  const san = derTag(0x30, sanEntries);
+  const exts = derTag(0xa3, [derTag(0x30, [derTag(0x30, [derOid('2.5.29.17'), derTag(0x04, san)])])]);
+
+  const tbs = derTag(0x30, [
+    derTag(0xa0, [derInt(Buffer.from([2]))]),
+    derInt(crypto.randomBytes(8)),
+    algId,
+    subject,
+    validity,
+    subject,
+    spki,
+    exts
+  ]);
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derTag(0x30, [tbs, algId, derTag(0x03, Buffer.concat([Buffer.from([0]), sig]))]);
+  const cert = `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+  const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+  try {
+    fs.writeFileSync(cachePath, JSON.stringify({ key, cert, expiresAt: expires.getTime() }), { mode: 0o600 });
+  } catch {
+    // Non-fatal if temp cache cannot be written
+  }
+  return { key, cert };
+}
+
 function createLanServer(options = {}) {
   const host = options.host || '0.0.0.0';
   const envPort = process.env.PORT !== undefined && process.env.PORT !== ''
     ? Number(process.env.PORT)
     : DEFAULT_PORT;
   const port = options.port ?? (Number.isFinite(envPort) ? envPort : DEFAULT_PORT);
+  const httpsPort = options.https === false ? null : (options.httpsPort ?? (port === 0 ? 0 : port + 1));
   const pin = String(options.pin || process.env.SC_LAN_PIN || generatePin());
   const publicDir = options.publicDir || PUBLIC_DIR;
   const lanIp = options.lanIp || getLanIpAddress();
@@ -294,12 +398,17 @@ function createLanServer(options = {}) {
   function getServerInfo() {
     const addr = server.address();
     const activePort = typeof addr === 'object' && addr ? addr.port : port;
+    const httpsAddr = httpsServer && httpsServer.listening ? httpsServer.address() : null;
+    const activeHttpsPort = typeof httpsAddr === 'object' && httpsAddr ? httpsAddr.port : null;
+    const useHttps = Boolean(activeHttpsPort);
     return {
       lanIp,
       port: activePort,
+      httpsPort: activeHttpsPort,
       pin,
-      url: `http://${lanIp}:${activePort}/?pin=${pin}`,
-      shortUrl: `http://${lanIp}:${activePort}`,
+      url: useHttps ? `https://${lanIp}:${activeHttpsPort}/?pin=${pin}` : `http://${lanIp}:${activePort}/?pin=${pin}`,
+      shortUrl: useHttps ? `https://${lanIp}:${activeHttpsPort}` : `http://${lanIp}:${activePort}`,
+      httpUrl: `http://${lanIp}:${activePort}/?pin=${pin}`,
       extConnected: Boolean(extClient),
       mobileCount: mobileClients.size
     };
@@ -320,7 +429,7 @@ function createLanServer(options = {}) {
     }
   }
 
-  const server = http.createServer((req, res) => {
+  function handleRequest(req, res) {
     const reqUrl = new URL(req.url || '/', 'http://localhost');
 
     if (reqUrl.pathname === '/api/info') {
@@ -372,9 +481,9 @@ function createLanServer(options = {}) {
       });
       res.end(req.method === 'HEAD' ? undefined : content);
     });
-  });
+  }
 
-  server.on('upgrade', (req, socket) => {
+  function handleUpgrade(req, socket) {
     const reqUrl = new URL(req.url || '/', 'http://localhost');
 
     if (reqUrl.pathname === '/ext') {
@@ -467,7 +576,21 @@ function createLanServer(options = {}) {
     }
 
     rejectUpgrade(socket, 404, 'Not Found');
-  });
+  }
+
+  const server = http.createServer(handleRequest);
+  server.on('upgrade', handleUpgrade);
+
+  let httpsServer = null;
+  if (httpsPort !== null) {
+    try {
+      const tlsCreds = createSelfSignedCert(lanIp);
+      httpsServer = https.createServer(tlsCreds, handleRequest);
+      httpsServer.on('upgrade', handleUpgrade);
+    } catch {
+      httpsServer = null;
+    }
+  }
 
   const pingTimer = setInterval(() => {
     if (extClient) extClient.ping();
@@ -480,11 +603,16 @@ function createLanServer(options = {}) {
     clearInterval(pingTimer);
     if (extClient) extClient.close(1001);
     for (const m of [...mobileClients]) m.close(1001);
+    if (httpsServer && httpsServer.listening) {
+      httpsServer.close(() => origClose(cb));
+      return server;
+    }
     return origClose(cb);
   };
 
   return {
     server,
+    httpsServer,
     host,
     port,
     pin,
@@ -492,7 +620,22 @@ function createLanServer(options = {}) {
     getServerInfo,
     start() {
       return new Promise((resolve) => {
-        server.listen(port, host, () => resolve(getServerInfo()));
+        server.listen(port, host, () => {
+          if (!httpsServer) {
+            resolve(getServerInfo());
+            return;
+          }
+          const onHttpsErr = () => {
+            httpsServer.removeListener('error', onHttpsErr);
+            httpsServer = null;
+            resolve(getServerInfo());
+          };
+          httpsServer.once('error', onHttpsErr);
+          httpsServer.listen(httpsPort, host, () => {
+            httpsServer.removeListener('error', onHttpsErr);
+            resolve(getServerInfo());
+          });
+        });
       });
     }
   };

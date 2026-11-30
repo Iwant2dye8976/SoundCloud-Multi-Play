@@ -9,7 +9,6 @@ const pinFormEl = document.getElementById('pin-form');
 const pinInputEl = document.getElementById('pin-input');
 const pinErrorEl = document.getElementById('pin-error');
 const btnScanQr = document.getElementById('btn-scan-qr');
-const qrFileInputEl = document.getElementById('qr-file-input');
 const qrScannerEl = document.getElementById('qr-scanner');
 const qrVideoEl = document.getElementById('qr-video');
 const btnScanCancel = document.getElementById('btn-scan-cancel');
@@ -445,8 +444,35 @@ function stopQrScanner() {
   qrScannerEl?.classList.add('hidden');
 }
 
+function decodeQrFromVideoFrame(canvas, ctx) {
+  if (!globalThis.scQrDecode?.decodeQrFromImageData) return '';
+  const vw = qrVideoEl.videoWidth || 0;
+  const vh = qrVideoEl.videoHeight || 0;
+  if (!vw || !vh) return '';
+  const maxDim = 720;
+  const scale = Math.min(1, maxDim / Math.max(vw, vh));
+  const w = Math.max(21, Math.round(vw * scale));
+  const h = Math.max(21, Math.round(vh * scale));
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  ctx.drawImage(qrVideoEl, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const decoded = globalThis.scQrDecode.decodeQrFromImageData(imgData.data, w, h);
+  return extractPinFromQrValue(decoded);
+}
+
 async function startLiveQrScanner() {
-  const detector = new BarcodeDetector({ formats: ['qr_code'] });
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('CAMERA_UNAVAILABLE');
+  }
+  stopQrScanner();
+  const detector = 'BarcodeDetector' in window ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
+  const canvas = detector ? null : document.createElement('canvas');
+  const ctx = canvas ? canvas.getContext('2d', { willReadFrequently: true }) : null;
+  if (!detector && (!ctx || !globalThis.scQrDecode?.decodeQrFromImageData)) {
+    throw new Error('DECODER_UNAVAILABLE');
+  }
+
   qrStream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: { ideal: 'environment' } },
     audio: false
@@ -459,15 +485,21 @@ async function startLiveQrScanner() {
   const scanFrame = async () => {
     if (!qrStream) return;
     try {
-      const codes = await detector.detect(qrVideoEl);
-      for (const code of codes) {
-        const pin = extractPinFromQrValue(code.rawValue);
-        if (pin) {
-          stopQrScanner();
-          pinInputEl.value = pin;
-          connectWebSocket(pin);
-          return;
+      let pin = '';
+      if (detector) {
+        const codes = await detector.detect(qrVideoEl);
+        for (const code of codes) {
+          pin = extractPinFromQrValue(code.rawValue);
+          if (pin) break;
         }
+      } else {
+        pin = decodeQrFromVideoFrame(canvas, ctx);
+      }
+      if (pin) {
+        stopQrScanner();
+        pinInputEl.value = pin;
+        connectWebSocket(pin);
+        return;
       }
     } catch {
       // Ignore single-frame detection errors
@@ -477,88 +509,31 @@ async function startLiveQrScanner() {
   scanFrame();
 }
 
-async function decodeQrFromFile(file) {
-  if ('BarcodeDetector' in window) {
-    try {
-      const detector = new BarcodeDetector({ formats: ['qr_code'] });
-      const bitmap = await createImageBitmap(file);
-      try {
-        const codes = await detector.detect(bitmap);
-        for (const code of codes) {
-          const pin = extractPinFromQrValue(code.rawValue);
-          if (pin) return pin;
-        }
-      } finally {
-        bitmap.close?.();
-      }
-    } catch {
-      // Fall through to pure-JS decoder
-    }
-  }
-
-  if (!globalThis.scQrDecode?.decodeQrFromImageData) return '';
-
-  const imgUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = reject;
-      el.src = imgUrl;
-    });
-    const maxDim = 720;
-    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-    const w = Math.max(21, Math.round((img.naturalWidth || 1) * scale));
-    const h = Math.max(21, Math.round((img.naturalHeight || 1) * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0, w, h);
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const decoded = globalThis.scQrDecode.decodeQrFromImageData(imgData.data, w, h);
-    return extractPinFromQrValue(decoded);
-  } finally {
-    URL.revokeObjectURL(imgUrl);
-  }
-}
-
 btnScanQr?.addEventListener('click', async () => {
-  if ('BarcodeDetector' in window && window.isSecureContext && navigator.mediaDevices?.getUserMedia) {
-    try {
-      await startLiveQrScanner();
-      return;
-    } catch {
-      stopQrScanner();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    if (location.protocol === 'http:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+      const httpsPort = Number(location.port || 3847) + 1;
+      pinErrorEl.textContent = `Live camera requires HTTPS. Open https://${location.hostname}:${httpsPort} or enter the 6-digit PIN above.`;
+    } else {
+      pinErrorEl.textContent = 'Live camera requires HTTPS or localhost. Enter the 6-digit PIN above.';
     }
+    pinErrorEl.classList.remove('hidden');
+    return;
   }
-
-  // Works on HTTP LAN for both Android and iOS via native camera capture
-  qrFileInputEl?.click();
+  try {
+    await startLiveQrScanner();
+  } catch (err) {
+    stopQrScanner();
+    if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+      pinErrorEl.textContent = 'Camera permission denied. Allow camera access or enter the 6-digit PIN above.';
+    } else {
+      pinErrorEl.textContent = 'Could not start live camera scanner. Enter the 6-digit PIN above.';
+    }
+    pinErrorEl.classList.remove('hidden');
+  }
 });
 
 btnScanCancel?.addEventListener('click', stopQrScanner);
-
-qrFileInputEl?.addEventListener('change', async () => {
-  const file = qrFileInputEl.files?.[0];
-  qrFileInputEl.value = '';
-  if (!file) return;
-
-  try {
-    const pin = await decodeQrFromFile(file);
-    if (pin) {
-      pinErrorEl.classList.add('hidden');
-      pinInputEl.value = pin;
-      connectWebSocket(pin);
-      return;
-    }
-    pinErrorEl.textContent = 'No valid pairing QR code found in photo. Try a closer, clear shot.';
-    pinErrorEl.classList.remove('hidden');
-  } catch {
-    pinErrorEl.textContent = 'Could not decode QR code from photo.';
-    pinErrorEl.classList.remove('hidden');
-  }
-});
 
 btnDisconnect.addEventListener('click', () => {
   manualDisconnect = true;

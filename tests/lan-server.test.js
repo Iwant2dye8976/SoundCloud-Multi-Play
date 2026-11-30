@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const https = require('node:https');
+const tls = require('node:tls');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -411,4 +413,134 @@ test('mobile remote copy link copies clean URL, supports HTTP fallback, and rese
   await btnCopy.dispatch('click');
   assert.equal(copyText.textContent, 'Copy failed');
   assert.equal(btnCopy.classList.contains('copied'), false);
+});
+
+test('mobile remote live QR scanner uses getUserMedia + canvas fallback and handles unavailable/denied camera', async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '..', 'lan-server', 'public', 'index.html'), 'utf8');
+  assert.doesNotMatch(html, /id="qr-file-input"/);
+  assert.match(html, /id="btn-scan-qr"/);
+  assert.match(html, /id="qr-scanner"/);
+  assert.match(html, /id="qr-video"/);
+
+  const appSrc = fs.readFileSync(path.resolve(__dirname, '..', 'lan-server', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, createMockElement(id));
+    return elements.get(id);
+  };
+
+  let trackStopped = false;
+  let wsConnectedUrl = '';
+  let getUserMediaMode = 'ok';
+  const mockCanvas = {
+    width: 0,
+    height: 0,
+    getContext() {
+      return {
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) })
+      };
+    }
+  };
+
+  const ctx = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    String,
+    Number,
+    Boolean,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    location: { search: '', protocol: 'https:', host: '192.168.1.50:3847' },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    WebSocket: class MockWebSocket {
+      constructor(url) { wsConnectedUrl = url; }
+      close() {}
+    },
+    scQrDecode: {
+      decodeQrFromImageData: () => 'http://192.168.1.50:3847/?pin=246810'
+    },
+    navigator: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          if (getUserMediaMode === 'denied') {
+            const err = new Error('Permission denied');
+            err.name = 'NotAllowedError';
+            throw err;
+          }
+          return {
+            getTracks: () => [{ stop() { trackStopped = true; } }]
+          };
+        }
+      }
+    },
+    window: { addEventListener() {} },
+    document: {
+      body: createMockElement('body'),
+      getElementById(id) {
+        const el = getEl(id);
+        if (id === 'qr-video') {
+          el.videoWidth = 640;
+          el.videoHeight = 480;
+          el.play = async () => {};
+        }
+        return el;
+      },
+      createElement(tag) {
+        if (tag === 'canvas') return mockCanvas;
+        return createMockElement(tag);
+      }
+    }
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(appSrc, ctx);
+
+  const btnScanQr = getEl('btn-scan-qr');
+  const pinInput = getEl('pin-input');
+  const pinError = getEl('pin-error');
+
+  // 1. Live scan with canvas + scQrDecode fallback (no BarcodeDetector in ctx)
+  await btnScanQr.dispatch('click');
+  assert.equal(trackStopped, true);
+  assert.equal(pinInput.value, '246810');
+  assert.match(wsConnectedUrl, /\/mobile\?pin=246810$/);
+
+  // 2. Permission denied error
+  getUserMediaMode = 'denied';
+  await btnScanQr.dispatch('click');
+  assert.equal(pinError.classList.contains('hidden'), false);
+  assert.match(pinError.textContent, /Camera permission denied/);
+
+  // 3. Insecure HTTP / no mediaDevices error
+  delete ctx.navigator.mediaDevices;
+  ctx.location = { search: '', protocol: 'http:', hostname: '192.168.1.50', port: '3847', host: '192.168.1.50:3847' };
+  await btnScanQr.dispatch('click');
+  assert.equal(pinError.classList.contains('hidden'), false);
+  assert.match(pinError.textContent, /https:\/\/192\.168\.1\.50:3848/);
+});
+
+test('lan-server exposes HTTPS endpoint with self-signed cert and https:// pairing URL', async (t) => {
+  const https = require('node:https');
+  const instance = createLanServer({ port: 0, httpsPort: 0, pin: '445566', lanIp: '127.0.0.1' });
+  const info = await instance.start();
+  t.after(() => new Promise((resolve) => instance.server.close(resolve)));
+
+  assert.ok(info.httpsPort > 0);
+  assert.equal(info.url, `https://127.0.0.1:${info.httpsPort}/?pin=445566`);
+  assert.equal(info.shortUrl, `https://127.0.0.1:${info.httpsPort}`);
+
+  const res = await new Promise((resolve, reject) => {
+    https.get({ host: '127.0.0.1', port: info.httpsPort, path: '/', rejectUnauthorized: false }, (r) => {
+      let body = '';
+      r.on('data', (c) => { body += c; });
+      r.on('end', () => resolve({ statusCode: r.statusCode, body }));
+    }).on('error', reject);
+  });
+  assert.equal(res.statusCode, 200);
+  assert.match(res.body, /SoundCloud Remote/);
 });

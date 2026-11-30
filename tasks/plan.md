@@ -1,23 +1,25 @@
-# Plan: Copy Song Link on Mobile Device (LAN Mobile Remote)
+# Plan: Live Camera QR Code Scanning for Mobile Pairing
 
 ## Components & Dependencies
-1. **UI Markup (`lan-server/public/index.html`)**: Add `#btn-copy` inside `.social-row` with `.icon-copy-link`, `.icon-copy-done.hidden`, and `#copy-text` ("Copy link").
-2. **Styling (`lan-server/public/style.css`)**: Update `.social-row` from `repeat(2, 1fr)` to `repeat(3, 1fr)` and add `.social-btn.copied` matching `popup/popup.css`.
-3. **Client Logic (`lan-server/public/app.js`)**:
-   - Cache `#btn-copy`, `#copy-text`, `.icon-copy-link`, `.icon-copy-done`.
-   - Track `lastRenderedTrackUrl` and `copyResetTimer`.
-   - In `renderState(state)`: reset copy button when track URL changes (or when `!state?.hasTrack`), and set `btnCopy.disabled = !cleanTrackUrl(state.trackUrl)`.
-   - Implement `copyTextToClipboard(text)`: try `navigator.clipboard.writeText(text)` when available; if unavailable or rejected (common on non-HTTPS `http://<lan-ip>:<port>` origins), fall back to a temporary off-screen `<textarea>` + `document.execCommand('copy')`.
-   - Implement `copySongLink()` and wire `btnCopy.addEventListener('click', copySongLink)`.
-4. **Tests (`tests/lan-server.test.js`)**: Add tests verifying `#btn-copy` markup, clean URL stripping, `navigator.clipboard` path, `execCommand('copy')` fallback on HTTP LAN, disabled state when `trackUrl` is absent, and reset on track change.
-5. **Version & Docs (`manifest.json`, `README.md`, `README.vi.md`)**: Bump `manifest.json` patch/minor version (`1.6.1` → `1.6.2`) and mention Copy link in LAN Mobile Remote docs if applicable.
+1. **Markup (`lan-server/public/index.html`)**: Remove `#qr-file-input` so the pairing view only has `#btn-scan-qr`, `#qr-scanner`, `#qr-video`, and `#btn-scan-cancel`.
+2. **Client Logic (`lan-server/public/app.js`)**:
+   - Remove `qrFileInputEl` and `decodeQrFromFile`.
+   - Update `startLiveQrScanner()`:
+     - Request camera via `navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false })`.
+     - Use `BarcodeDetector` if `'BarcodeDetector' in window`; otherwise fall back to an off-screen `<canvas>` (`ctx.drawImage(qrVideoEl, ...)` + `globalThis.scQrDecode.decodeQrFromImageData(...)`).
+     - Wait for video dimensions (`videoWidth > 0 && videoHeight > 0`) before drawing to canvas.
+     - On valid PIN detection, call `stopQrScanner()`, populate `pinInputEl.value`, and call `connectWebSocket(pin)`.
+   - Update `btnScanQr` click handler:
+     - If `!navigator.mediaDevices?.getUserMedia`, show a clear message in `#pin-error` (`Live camera requires HTTPS or localhost. Enter the 6-digit PIN above.`).
+     - Otherwise call `startLiveQrScanner()`, and on error (e.g., permission denied), call `stopQrScanner()` and show an actionable message in `#pin-error`.
+3. **Tests (`tests/lan-server.test.js`)**:
+   - Verify `#qr-file-input` is removed from `lan-server/public/index.html`.
+   - Test live QR scanning with `BarcodeDetector` and with `<canvas>` + `scQrDecode.decodeQrFromImageData` fallback.
+   - Test error message when `getUserMedia` is unavailable or rejects.
+4. **Version (`manifest.json`)**: Bump `"version"` (`1.7.0` -> `1.7.1` or `1.8.0` — behavior change -> `1.8.0`).
 
 ## Implementation Order
-1. `lan-server/public/index.html` + `lan-server/public/style.css`
+1. `lan-server/public/index.html`
 2. `lan-server/public/app.js`
 3. `tests/lan-server.test.js`
-4. `manifest.json` + docs + full test verification
-
-## Risks & Mitigations
-- **Non-HTTPS LAN clipboard restriction**: Mobile browsers often block `navigator.clipboard.writeText` on `http://192.168.x.x`. Mitigate with `execCommand('copy')` textarea fallback and `"Copy failed"` feedback if both fail.
-- **500ms/WebSocket state updates resetting `"Copied!"` state**: Guard `resetCopyButton()` with `lastRenderedTrackUrl` diff check so state updates for the same track do not prematurely clear the `"Copied!"` indicator.
+4. `manifest.json` + full verification
