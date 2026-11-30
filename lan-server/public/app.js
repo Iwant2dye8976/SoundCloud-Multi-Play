@@ -64,6 +64,11 @@ const followTextEl = document.getElementById('follow-text');
 const iconFollowAdd = btnFollow.querySelector('.icon-follow-add');
 const iconFollowCheck = btnFollow.querySelector('.icon-follow-check');
 
+const btnCopy = document.getElementById('btn-copy');
+const copyTextEl = document.getElementById('copy-text');
+const iconCopyLink = btnCopy.querySelector('.icon-copy-link');
+const iconCopyDone = btnCopy.querySelector('.icon-copy-done');
+
 let ws = null;
 let activePin = '';
 let reconnectTimer = null;
@@ -71,6 +76,8 @@ let manualDisconnect = false;
 let extConnected = false;
 let latestState = null;
 let lastTabsKey = '';
+let lastRenderedTrackUrl = '';
+let copyResetTimer = null;
 let isDraggingSeek = false;
 let seekLockUntil = 0;
 let isDraggingVolume = false;
@@ -181,9 +188,73 @@ function getHighResArtworkUrl(url) {
   );
 }
 
+function cleanTrackUrl(url) {
+  return url ? String(url).split('?')[0] : '';
+}
+
+function resetCopyButton() {
+  clearTimeout(copyResetTimer);
+  copyResetTimer = null;
+  btnCopy.classList.remove('copied');
+  iconCopyLink.classList.remove('hidden');
+  iconCopyDone.classList.add('hidden');
+  copyTextEl.textContent = 'Copy link';
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall back to execCommand on non-HTTPS LAN origins
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    if (!document.execCommand?.('copy')) {
+      throw new Error('execCommand copy failed');
+    }
+  } finally {
+    textarea.remove();
+  }
+}
+
+async function copySongLink() {
+  const url = cleanTrackUrl(latestState?.trackUrl);
+  if (!url) return;
+  try {
+    await copyTextToClipboard(url);
+    resetCopyButton();
+    btnCopy.classList.add('copied');
+    iconCopyLink.classList.add('hidden');
+    iconCopyDone.classList.remove('hidden');
+    copyTextEl.textContent = 'Copied!';
+    copyResetTimer = setTimeout(resetCopyButton, 1800);
+  } catch {
+    resetCopyButton();
+    copyTextEl.textContent = 'Copy failed';
+    copyResetTimer = setTimeout(resetCopyButton, 1800);
+  }
+}
+
 function renderState(state, lastPlayed = null) {
   latestState = state;
   if (!state || !state.hasTrack) {
+    if (lastRenderedTrackUrl) {
+      lastRenderedTrackUrl = '';
+      resetCopyButton();
+    }
+    btnCopy.disabled = true;
     emptyStateEl.classList.remove('hidden');
     playerContentEl.classList.add('hidden');
     emptyMessageEl.textContent = extConnected
@@ -247,6 +318,13 @@ function renderState(state, lastPlayed = null) {
   followTextEl.textContent = following ? 'Following' : 'Follow';
   iconFollowAdd.classList.toggle('hidden', following);
   iconFollowCheck.classList.toggle('hidden', !following);
+
+  const nextTrackUrl = cleanTrackUrl(state.trackUrl);
+  if (nextTrackUrl !== lastRenderedTrackUrl) {
+    lastRenderedTrackUrl = nextTrackUrl;
+    resetCopyButton();
+  }
+  btnCopy.disabled = !nextTrackUrl;
 
   if (!isDraggingSeek && Date.now() > seekLockUntil) {
     const ratio = state.durationSec > 0 ? state.currentTimeSec / state.durationSec : 0;
@@ -505,6 +583,7 @@ btnRepeat.addEventListener('click', () => sendCommand('toggleRepeat'));
 btnMute.addEventListener('click', () => sendCommand('toggleMute'));
 btnLike.addEventListener('click', () => sendCommand('toggleLike'));
 btnFollow.addEventListener('click', () => sendCommand('toggleFollow'));
+btnCopy.addEventListener('click', copySongLink);
 
 resumeBtn?.addEventListener('click', () => sendWs({ type: 'RESUME_LAST_PLAYED' }));
 clearResumeBtn?.addEventListener('click', () => sendWs({ type: 'CLEAR_LAST_PLAYED' }));

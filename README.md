@@ -13,7 +13,7 @@ A Manifest V3 Chrome extension that keeps SoundCloud playing across tabs and dev
 - **Like & Follow** — Like the playing track or follow its artist directly from the popup.
 - **Track downloader** — Download the currently playing track (`.m4a` AAC or `.mp3` when provided by SoundCloud) with live progress, timeout/retry protection, and click-to-cancel support.
 - **Save & resume progress** — Automatically saves your playback position for the latest track, resets it when you play a new song, skip, or finish the track, and lets you resume from the popup.
-- **LAN mobile remote** — Control playback, seek, volume, shuffle/repeat, Like/Follow, and SoundCloud tabs from any phone on the same Wi-Fi/LAN via a zero-dependency companion server with PIN + QR code pairing.
+- **LAN mobile remote** — Control playback, seek, volume, shuffle/repeat, Like/Follow/Copy link, and SoundCloud tabs from any phone on the same Wi-Fi/LAN via a zero-dependency companion server with PIN + QR code pairing.
 
 ## LAN Mobile Remote
 
