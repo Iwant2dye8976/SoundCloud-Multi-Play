@@ -1,19 +1,21 @@
 :root {
-  --bg: #0e0e10;
-  --surface: #17171a;
-  --surface-raised: #202024;
+  --bg: #09090b;
+  --surface: #121216;
+  --surface-raised: #1a1a20;
   --border: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.16);
   --ink: #f4f4f5;
-  --muted: #9ca3af;
+  --muted: #a1a1aa;
   --subtle: #71717a;
   --accent: #ff5500;
   --accent-hover: #ff6b1f;
+  --accent-glow: rgba(255, 85, 0, 0.34);
   --ok: #22c55e;
   --warn: #f59e0b;
   --danger: #ef4444;
   --radius-card: 16px;
-  --radius-btn: 10px;
+  --radius-btn: 11px;
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 10px 28px rgba(0, 0, 0, 0.38);
 }
 
 * {
@@ -25,7 +27,7 @@
 
 html, body {
   min-height: 100%;
-  background: var(--bg);
+  background: radial-gradient(110% 45% at 50% 0%, rgba(255, 85, 0, 0.09), transparent 65%), var(--bg);
   color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -62,12 +64,13 @@ html, body {
   width: 36px;
   height: 36px;
   border-radius: 10px;
-  background: var(--accent);
+  background: linear-gradient(135deg, #ff6b1f 0%, #ff4500 100%);
   color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  box-shadow: 0 4px 14px rgba(255, 85, 0, 0.28);
 }
 
 .brand-text h1 {
@@ -122,6 +125,7 @@ html, body {
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
   padding: 18px;
+  box-shadow: var(--shadow-card);
 }
 
 /* PIN screen */
@@ -608,18 +612,25 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 58px;
-  height: 58px;
+  width: 60px;
+  height: 60px;
   border: none;
   border-radius: 50%;
-  background: var(--accent);
+  background: linear-gradient(135deg, #ff6b1f 0%, #ff4500 100%);
   color: #ffffff;
   cursor: pointer;
   flex-shrink: 0;
+  box-shadow: 0 6px 20px var(--accent-glow);
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.14s ease, filter 0.14s ease;
+}
+
+.play-btn:hover {
+  filter: brightness(1.06);
+  box-shadow: 0 8px 24px rgba(255, 85, 0, 0.44);
+  transform: translateY(-1px);
 }
 
 .play-btn:active {
-  background: var(--accent-hover);
   transform: scale(0.95);
 }
 
