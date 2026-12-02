@@ -255,7 +255,9 @@ async function handleLanMessage(msg) {
       port: msg.port,
       pin: msg.pin,
       url: msg.url,
-      shortUrl: msg.shortUrl
+      shortUrl: msg.shortUrl,
+      trustedDeviceCount: Number(msg.trustedDeviceCount || 0),
+      trustedDevices: Array.isArray(msg.trustedDevices) ? msg.trustedDevices : []
     };
     lanMobileCount = Number(msg.mobileCount || 0);
     if (lanMobileCount > 0) {
@@ -564,6 +566,36 @@ chrome.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true });
     })();
     return true;
+  }
+
+  if (message?.type === 'LAN_FORGET_DEVICE' && message.deviceId) {
+    const isOpen = Boolean(lanWs && lanWs.readyState === 1);
+    const targetId = String(message.deviceId);
+    if (isOpen) {
+      sendLanJson({ type: 'FORGET_DEVICE', deviceId: targetId });
+      if (lanServerInfo) {
+        const nextDevices = (lanServerInfo.trustedDevices || []).filter((d) => d.id !== targetId);
+        lanServerInfo = {
+          ...lanServerInfo,
+          trustedDevices: nextDevices,
+          trustedDeviceCount: nextDevices.length
+        };
+      }
+    }
+    sendResponse({ ok: isOpen });
+    return false;
+  }
+
+  if (message?.type === 'LAN_FORGET_DEVICES') {
+    const isOpen = Boolean(lanWs && lanWs.readyState === 1);
+    if (isOpen) {
+      sendLanJson({ type: 'FORGET_ALL_DEVICES' });
+      if (lanServerInfo) {
+        lanServerInfo = { ...lanServerInfo, trustedDeviceCount: 0, trustedDevices: [] };
+      }
+    }
+    sendResponse({ ok: isOpen });
+    return false;
   }
 
   return false;

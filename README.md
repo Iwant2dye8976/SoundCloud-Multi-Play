@@ -24,7 +24,7 @@ A Manifest V3 Chrome extension that keeps SoundCloud playing across tabs and dev
    powershell -NoProfile -ExecutionPolicy Bypass -File "C:\soundcloud\lan-server\install-native-host.ps1"
    ```
 2. Reload the extension in `chrome://extensions`.
-3. Toggle **LAN Mobile Remote** on in the popup — Chrome now starts and stops the companion server automatically in the background with no terminal needed. Scan the QR code (or open the LAN URL and enter the 6-digit PIN) on your phone.
+3. Toggle **LAN Mobile Remote** on in the popup — Chrome now starts and stops the companion server automatically in the background with no terminal needed. Scan the QR code (or open the LAN URL and enter the 6-digit PIN) on your phone. With **Remember this device** checked, your phone stays paired across PC/server restarts until you tap **Unpair** on the phone or remove it from the **Remembered devices** list (**Forget** / **Forget all**) in the popup.
 
 *(To remove the auto-start registration and `sc-remote` CLI shim later, run `powershell -NoProfile -ExecutionPolicy Bypass -File "C:\soundcloud\lan-server\uninstall-native-host.ps1"`.)*
 

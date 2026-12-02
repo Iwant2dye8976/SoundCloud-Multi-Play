@@ -24,7 +24,7 @@ Tiện ích mở rộng Chrome (Manifest V3) giúp SoundCloud tiếp tục phát
    powershell -NoProfile -ExecutionPolicy Bypass -File "C:\soundcloud\lan-server\install-native-host.ps1"
    ```
 2. Tải lại tiện ích tại `chrome://extensions`.
-3. Bật **LAN Mobile Remote** trong popup — Chrome sẽ tự động chạy ngầm máy chủ cầu nối (không cần mở terminal) và tự dừng khi tắt. Quét mã QR hoặc mở địa chỉ LAN và nhập mã PIN 6 chữ số trên điện thoại.
+3. Bật **LAN Mobile Remote** trong popup — Chrome sẽ tự động chạy ngầm máy chủ cầu nối (không cần mở terminal) và tự dừng khi tắt. Quét mã QR hoặc mở địa chỉ LAN và nhập mã PIN 6 chữ số trên điện thoại. Khi bật **Remember this device**, điện thoại sẽ tự kết nối lại sau khi khởi động lại máy chủ/trình duyệt cho đến khi bạn bấm **Unpair** trên điện thoại hoặc xóa khỏi danh sách **Remembered devices** (**Forget** / **Forget all**) trong popup.
 
 *(Để gỡ bỏ cấu hình tự khởi động và lệnh `sc-remote`, chạy `powershell -NoProfile -ExecutionPolicy Bypass -File "C:\soundcloud\lan-server\uninstall-native-host.ps1"`.)*
 

@@ -8,6 +8,7 @@ const pinViewEl = document.getElementById('pin-view');
 const pinFormEl = document.getElementById('pin-form');
 const pinInputEl = document.getElementById('pin-input');
 const pinErrorEl = document.getElementById('pin-error');
+const rememberDeviceEl = document.getElementById('remember-device');
 const btnScanQr = document.getElementById('btn-scan-qr');
 const qrScannerEl = document.getElementById('qr-scanner');
 const qrVideoEl = document.getElementById('qr-video');
@@ -70,6 +71,7 @@ const iconCopyDone = btnCopy.querySelector('.icon-copy-done');
 
 let ws = null;
 let activePin = '';
+let activeToken = '';
 let reconnectTimer = null;
 let manualDisconnect = false;
 let extConnected = false;
@@ -335,7 +337,78 @@ function renderState(state, lastPlayed = null) {
   timeDurationEl.textContent = state.durationText || formatTime(state.durationSec);
 }
 
-function connectWebSocket(pin) {
+function getSavedDeviceToken() {
+  try {
+    const lsToken = localStorage.getItem('scLanDeviceToken');
+    if (lsToken) return lsToken;
+  } catch {
+    // Ignore localStorage errors
+  }
+  try {
+    const match = String(document.cookie || '').match(/(?:^|;\s*)scLanDeviceToken=([^;]+)/);
+    if (match) return decodeURIComponent(match[1]);
+  } catch {
+    // Ignore cookie errors
+  }
+  return '';
+}
+
+function saveDeviceToken(token) {
+  if (!token) return;
+  try {
+    localStorage.setItem('scLanDeviceToken', token);
+  } catch {
+    // Ignore localStorage errors
+  }
+  try {
+    document.cookie = `scLanDeviceToken=${encodeURIComponent(token)}; path=/; max-age=31536000; SameSite=Lax`;
+  } catch {
+    // Ignore cookie errors
+  }
+}
+
+function clearSavedDeviceToken() {
+  try {
+    localStorage.removeItem('scLanDeviceToken');
+  } catch {
+    // Ignore localStorage errors
+  }
+  try {
+    document.cookie = 'scLanDeviceToken=; path=/; max-age=0; SameSite=Lax';
+  } catch {
+    // Ignore cookie errors
+  }
+}
+
+async function sendDeviceInfo() {
+  let model = '';
+  try {
+    if (typeof navigator?.userAgentData?.getHighEntropyValues === 'function') {
+      const vals = await Promise.race([
+        navigator.userAgentData.getHighEntropyValues(['model']),
+        new Promise((r) => setTimeout(() => r(null), 150))
+      ]);
+      if (vals?.model && vals.model !== 'K') {
+        model = String(vals.model).trim();
+      }
+    }
+  } catch {
+    // Ignore UA-CH unavailability
+  }
+  const screenSize =
+    typeof screen !== 'undefined' && screen.width && screen.height
+      ? `${screen.width}x${screen.height}`
+      : '';
+  if (model || screenSize) {
+    sendWs({ type: 'DEVICE_INFO', model, screen: screenSize });
+  }
+}
+
+function connectWebSocket(auth) {
+  const pin = typeof auth === 'string' ? auth : (auth?.pin || '');
+  const token = typeof auth === 'object' && auth ? (auth.token || '') : '';
+  if (!pin && !token) return;
+
   clearTimeout(reconnectTimer);
   if (ws) {
     try { ws.close(); } catch { /* ignore */ }
@@ -343,11 +416,24 @@ function connectWebSocket(pin) {
   }
 
   activePin = pin;
+  activeToken = token;
   manualDisconnect = false;
   let openedOnce = false;
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${location.host}/mobile?pin=${encodeURIComponent(pin)}`;
+  const params = new URLSearchParams();
+  if (token && !pin) {
+    params.set('token', token);
+  } else {
+    params.set('pin', pin);
+    if (token) {
+      params.set('token', token);
+    }
+    if (rememberDeviceEl?.checked) {
+      params.set('remember', '1');
+    }
+  }
+  const url = `${proto}//${location.host}/mobile?${params.toString()}`;
   setConnectionStatus('waiting', 'Connecting...');
 
   const socket = new WebSocket(url);
@@ -355,10 +441,13 @@ function connectWebSocket(pin) {
 
   socket.addEventListener('open', () => {
     openedOnce = true;
-    sessionStorage.setItem('scLanPin', pin);
+    if (pin) {
+      try { sessionStorage.setItem('scLanPin', pin); } catch { /* ignore */ }
+    }
     showRemoteView();
     setConnectionStatus('waiting', 'Waiting for extension...');
     sendWs({ type: 'GET_STATE' });
+    sendDeviceInfo();
   });
 
   socket.addEventListener('message', (event) => {
@@ -366,6 +455,19 @@ function connectWebSocket(pin) {
     try {
       msg = JSON.parse(event.data);
     } catch {
+      return;
+    }
+
+    if (msg.type === 'DEVICE_TRUSTED' && msg.token) {
+      activeToken = msg.token;
+      activePin = '';
+      saveDeviceToken(msg.token);
+      try {
+        sessionStorage.removeItem('scLanPin');
+      } catch {
+        // Ignore storage errors
+      }
+      sendDeviceInfo();
       return;
     }
 
@@ -388,22 +490,48 @@ function connectWebSocket(pin) {
     }
   });
 
-  socket.addEventListener('close', () => {
+  socket.addEventListener('close', async (event) => {
     if (ws !== socket) return;
     ws = null;
     if (manualDisconnect) return;
 
-    if (!openedOnce) {
-      sessionStorage.removeItem('scLanPin');
+    if (!openedOnce || event.code === 1008) {
+      // If a token-authenticated reconnect failed before opening (e.g. server restarting),
+      // probe `/` first so a transient network drop doesn't wipe a valid device token.
+      if (!openedOnce && event.code !== 1008 && activeToken && typeof fetch === 'function') {
+        try {
+          const probe = await fetch('/', { method: 'HEAD', cache: 'no-store' });
+          if (!probe.ok) throw new Error('probe failed');
+        } catch {
+          setConnectionStatus('waiting', 'Server unreachable, retrying...');
+          reconnectTimer = setTimeout(() => {
+            if (!manualDisconnect && activeToken) {
+              connectWebSocket({ token: activeToken });
+            }
+          }, 2000);
+          return;
+        }
+      }
+
+      try {
+        sessionStorage.removeItem('scLanPin');
+      } catch {
+        // Ignore storage errors
+      }
+      clearSavedDeviceToken();
+      activePin = '';
+      activeToken = '';
       setConnectionStatus('error', 'Authentication failed');
-      showPinView('Invalid PIN or server rejected connection.');
+      showPinView(event.code === 1008
+        ? 'Device was unpaired on PC. Enter PIN or scan QR to reconnect.'
+        : 'Invalid PIN or session expired.');
       return;
     }
 
     setConnectionStatus('waiting', 'Reconnecting...');
     reconnectTimer = setTimeout(() => {
-      if (!manualDisconnect && activePin) {
-        connectWebSocket(activePin);
+      if (!manualDisconnect && (activeToken || activePin)) {
+        connectWebSocket(activeToken ? { token: activeToken } : { pin: activePin });
       }
     }, 2000);
   });
@@ -538,9 +666,18 @@ btnScanCancel?.addEventListener('click', stopQrScanner);
 btnDisconnect.addEventListener('click', () => {
   manualDisconnect = true;
   clearTimeout(reconnectTimer);
-  sessionStorage.removeItem('scLanPin');
+  try {
+    sessionStorage.removeItem('scLanPin');
+  } catch {
+    // Ignore storage errors
+  }
+  clearSavedDeviceToken();
   activePin = '';
+  activeToken = '';
   if (ws) {
+    if (ws.readyState === 1) {
+      sendWs({ type: 'UNPAIR' });
+    }
     try { ws.close(); } catch { /* ignore */ }
     ws = null;
   }
@@ -623,18 +760,38 @@ const releaseDrags = () => {
 window.addEventListener('pointerup', releaseDrags);
 window.addEventListener('pointercancel', releaseDrags);
 
+rememberDeviceEl?.addEventListener('change', () => {
+  try {
+    localStorage.setItem('scLanRemember', rememberDeviceEl.checked ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+});
+
 (function init() {
+  try {
+    const savedRemember = localStorage.getItem('scLanRemember');
+    if (rememberDeviceEl && savedRemember !== null) {
+      rememberDeviceEl.checked = savedRemember !== '0';
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
   const params = new URLSearchParams(location.search);
   const urlPin = params.get('pin');
+  const savedToken = getSavedDeviceToken();
   const savedPin = sessionStorage.getItem('scLanPin');
 
   if (urlPin) {
     history.replaceState(null, '', '/');
     pinInputEl.value = urlPin;
-    connectWebSocket(urlPin);
+    connectWebSocket(savedToken ? { pin: urlPin, token: savedToken } : { pin: urlPin });
+  } else if (savedToken) {
+    connectWebSocket({ token: savedToken });
   } else if (savedPin) {
     pinInputEl.value = savedPin;
-    connectWebSocket(savedPin);
+    connectWebSocket({ pin: savedPin });
   } else {
     showPinView();
   }

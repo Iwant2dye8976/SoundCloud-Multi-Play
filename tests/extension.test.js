@@ -693,6 +693,10 @@ test('popup focuses tab window, avoids redundant tabsBar rebuilds, resets copy e
     'lan-pin': createFakeElement('span'),
     'lan-url-btn': createFakeElement('button'),
     'lan-url-text': createFakeElement('span'),
+    'lan-devices': createFakeElement('div'),
+    'lan-devices-title': createFakeElement('span'),
+    'lan-devices-list': createFakeElement('div'),
+    'lan-forget-btn': createFakeElement('button'),
     'lan-offline': createFakeElement('div'),
     'lan-offline-text': createFakeElement('p'),
     'lan-copy-setup-btn': createFakeElement('button'),
@@ -1232,4 +1236,51 @@ test('content-main finds and clicks MUI Play button inside shadowRoot on PLAY_ON
   });
 
   assert.equal(muiClicked, true);
+});
+
+test('content-main does not overwrite saved progress with 5s when long-paused stream buffers before restore seek succeeds', () => {
+  const h = loadContentMainHarness();
+  h.sendBridgeMessage({ type: 'SET_SAVED_PROGRESS', savedProgress: {}, lastPlayed: null });
+
+  // Play Track A to 90s / 240s
+  h.titleEl.setAttribute('href', 'https://soundcloud.com/artist/track-a');
+  h.titleSpan.textContent = 'Track A';
+  h.progressWrap.setAttribute('aria-valuenow', '90');
+  h.progressWrap.setAttribute('aria-valuemax', '240');
+  h.timers.runIntervals();
+
+  // Pause Track A, then simulate stream resetting to 0:00 while paused
+  h.playEl.classList.remove('playing');
+  h.progressWrap.setAttribute('aria-valuenow', '0');
+  h.timers.runIntervals();
+
+  // Resume playback: stream initially ignores seeks and creeps to 5s..6s while buffering
+  h.playEl.classList.add('playing');
+  h.postedMessages.length = 0;
+  h.wrapperEvents.length = 0;
+
+  h.timers.runIntervals();
+  h.timers.flushTimeouts(350);
+  assert.equal(h.wrapperEvents[0]?.clientX, 375);
+
+  // Playback creeps to 5s before seek lands; savedProgress (90s) must NOT be overwritten with 5s
+  h.progressWrap.setAttribute('aria-valuenow', '5');
+  h.timers.runIntervals();
+  assert.equal(
+    h.postedMessages.find((m) => m.type === 'SAVE_PROGRESS' && !m.remove && m.entry?.timeSec < 80),
+    undefined
+  );
+
+  // Retry continues past 5s (attempt 2+) and succeeds once stream accepts seek
+  h.timers.flushTimeouts(800);
+  h.timers.flushTimeouts(350);
+  assert.ok(h.wrapperEvents.length >= 2);
+  h.progressWrap.setAttribute('aria-valuenow', '90');
+  h.timers.flushTimeouts(800);
+
+  // After restore succeeds at 90s, further playback saves normally
+  h.progressWrap.setAttribute('aria-valuenow', '93');
+  h.timers.runIntervals();
+  const updatedSave = h.postedMessages.find((m) => m.type === 'SAVE_PROGRESS' && m.entry?.timeSec === 93);
+  assert.ok(updatedSave);
 });

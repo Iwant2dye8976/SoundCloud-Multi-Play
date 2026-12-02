@@ -65,6 +65,71 @@ function generatePin() {
   return String(crypto.randomInt(100000, 1000000));
 }
 
+function hashToken(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
+function parseCookies(cookieHeader = '') {
+  const out = {};
+  for (const part of String(cookieHeader || '').split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function getDefaultTrustedDevicesPath() {
+  const baseDir = process.env.LOCALAPPDATA || path.join(os.homedir(), '.config');
+  return path.join(baseDir, 'SoundCloudMultiPlay', 'trusted-devices.json');
+}
+
+function normalizeRemoteIp(remoteAddress = '') {
+  return String(remoteAddress || '').replace(/^::ffff:/, '').trim();
+}
+
+function sanitizeDeviceText(value, maxLen = 48) {
+  return String(value || '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function formatDeviceLabel(userAgent = '', remoteAddress = '', model = '') {
+  const ua = String(userAgent || '');
+  let osName = 'Device';
+  if (/iPhone/i.test(ua)) osName = 'iPhone';
+  else if (/iPad/i.test(ua)) osName = 'iPad';
+  else if (/Android/i.test(ua)) osName = 'Android';
+  else if (/Windows/i.test(ua)) osName = 'Windows';
+  else if (/Macintosh|Mac OS X/i.test(ua)) osName = 'Mac';
+  else if (/Linux/i.test(ua)) osName = 'Linux';
+
+  let browser = '';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/CriOS|Chrome\//i.test(ua)) browser = 'Chrome';
+  else if (/FxiOS|Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua) && !/Chrome|Chromium/i.test(ua)) browser = 'Safari';
+
+  const cleanModel = sanitizeDeviceText(model, 48);
+  const ip = normalizeRemoteIp(remoteAddress);
+  if (cleanModel) {
+    if (browser) return `${cleanModel} (${browser})`;
+    if (osName !== 'Device') return `${cleanModel} (${osName})`;
+    return cleanModel;
+  }
+  if (osName !== 'Device' && browser) return `${osName} (${browser})`;
+  if (osName !== 'Device') return osName;
+  if (ip) return `Device (${ip})`;
+  return 'Remote device';
+}
+
 function timingSafeEqualStr(a, b) {
   const bufA = Buffer.from(String(a || ''), 'utf8');
   const bufB = Buffer.from(String(b || ''), 'utf8');
@@ -390,10 +455,55 @@ function createLanServer(options = {}) {
   const pin = String(options.pin || process.env.SC_LAN_PIN || generatePin());
   const publicDir = options.publicDir || PUBLIC_DIR;
   const lanIp = options.lanIp || getLanIpAddress();
+  const trustedDevicesPath = options.trustedDevicesPath || getDefaultTrustedDevicesPath();
 
   let extClient = null;
   let lastStateUpdate = null;
   const mobileClients = new Set();
+
+  function loadTrustedDevices() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(trustedDevicesPath, 'utf8'));
+      if (parsed && typeof parsed.devices === 'object' && parsed.devices !== null) {
+        return { ...parsed.devices };
+      }
+    } catch {
+      // No saved devices yet
+    }
+    return {};
+  }
+
+  let trustedDevices = loadTrustedDevices();
+
+  function saveTrustedDevices() {
+    try {
+      fs.mkdirSync(path.dirname(trustedDevicesPath), { recursive: true });
+      fs.writeFileSync(
+        trustedDevicesPath,
+        JSON.stringify({ devices: trustedDevices }, null, 2),
+        { mode: 0o600 }
+      );
+    } catch {
+      // Ignore disk write errors
+    }
+  }
+
+  function findDeviceByToken(token) {
+    if (!token) return null;
+    const candidateHash = hashToken(token);
+    for (const [deviceId, entry] of Object.entries(trustedDevices)) {
+      if (entry?.tokenHash && timingSafeEqualStr(candidateHash, entry.tokenHash)) {
+        return deviceId;
+      }
+    }
+    return null;
+  }
+
+  function notifyExtServerInfo() {
+    if (extClient) {
+      extClient.sendJson({ type: 'SERVER_INFO', ...getServerInfo() });
+    }
+  }
 
   function getServerInfo() {
     const addr = server.address();
@@ -401,6 +511,10 @@ function createLanServer(options = {}) {
     const httpsAddr = httpsServer && httpsServer.listening ? httpsServer.address() : null;
     const activeHttpsPort = typeof httpsAddr === 'object' && httpsAddr ? httpsAddr.port : null;
     const useHttps = Boolean(activeHttpsPort);
+    const onlineIds = new Set();
+    for (const m of mobileClients) {
+      if (m.deviceId) onlineIds.add(m.deviceId);
+    }
     return {
       lanIp,
       port: activePort,
@@ -410,7 +524,20 @@ function createLanServer(options = {}) {
       shortUrl: useHttps ? `https://${lanIp}:${activeHttpsPort}` : `http://${lanIp}:${activePort}`,
       httpUrl: `http://${lanIp}:${activePort}/?pin=${pin}`,
       extConnected: Boolean(extClient),
-      mobileCount: mobileClients.size
+      mobileCount: mobileClients.size,
+      trustedDeviceCount: Object.keys(trustedDevices).length,
+      trustedDevices: Object.entries(trustedDevices)
+        .map(([id, entry]) => ({
+          id,
+          name: entry?.name || 'Remote device',
+          model: entry?.model || '',
+          ip: entry?.ip || '',
+          screen: entry?.screen || '',
+          online: onlineIds.has(id),
+          createdAt: Number(entry?.createdAt || 0),
+          lastUsedAt: Number(entry?.lastUsedAt || 0)
+        }))
+        .sort((a, b) => Number(b.online) - Number(a.online) || b.lastUsedAt - a.lastUsedAt)
     };
   }
 
@@ -505,6 +632,27 @@ function createLanServer(options = {}) {
           if (msg?.type === 'STATE_UPDATE') {
             lastStateUpdate = msg;
             broadcastToMobile(msg);
+          } else if (msg?.type === 'FORGET_DEVICE' && msg.deviceId) {
+            const targetId = String(msg.deviceId);
+            if (trustedDevices[targetId]) {
+              delete trustedDevices[targetId];
+              saveTrustedDevices();
+            }
+            for (const m of [...mobileClients]) {
+              if (m.deviceId === targetId) {
+                m.close(1008);
+              }
+            }
+            notifyExtServerInfo();
+          } else if (msg?.type === 'FORGET_ALL_DEVICES') {
+            trustedDevices = {};
+            saveTrustedDevices();
+            for (const m of [...mobileClients]) {
+              if (m.isTrustedDevice) {
+                m.close(1008);
+              }
+            }
+            notifyExtServerInfo();
           } else if (msg?.type === 'PING') {
             client.sendJson({ type: 'PONG' });
           }
@@ -527,12 +675,48 @@ function createLanServer(options = {}) {
     }
 
     if (reqUrl.pathname === '/mobile') {
+      const cookies = parseCookies(req.headers.cookie);
       const providedPin = reqUrl.searchParams.get('pin') || '';
-      if (!timingSafeEqualStr(providedPin, pin)) {
+      const providedToken = reqUrl.searchParams.get('token') || cookies.scLanDeviceToken || '';
+      const remember = reqUrl.searchParams.get('remember') === '1';
+
+      const pinOk = Boolean(providedPin && timingSafeEqualStr(providedPin, pin));
+      let matchedDeviceId = findDeviceByToken(providedToken);
+      const authByToken = Boolean(matchedDeviceId);
+
+      if (!pinOk && !authByToken) {
         rejectUpgrade(socket, 401, 'Unauthorized');
         return;
       }
       if (!acceptUpgrade(req, socket)) return;
+
+      const reqUa = req.headers['user-agent'] || '';
+      const reqIp = normalizeRemoteIp(req.socket.remoteAddress);
+      let issuedToken = '';
+      if (authByToken && trustedDevices[matchedDeviceId]) {
+        trustedDevices[matchedDeviceId].lastUsedAt = Date.now();
+        if (reqIp) trustedDevices[matchedDeviceId].ip = reqIp;
+        if (!trustedDevices[matchedDeviceId].name) {
+          trustedDevices[matchedDeviceId].name = formatDeviceLabel(reqUa, reqIp, trustedDevices[matchedDeviceId].model);
+        }
+        saveTrustedDevices();
+        if (pinOk && providedToken) {
+          issuedToken = providedToken;
+        }
+      } else if (pinOk && remember) {
+        matchedDeviceId = crypto.randomBytes(12).toString('hex');
+        issuedToken = crypto.randomBytes(32).toString('hex');
+        trustedDevices[matchedDeviceId] = {
+          name: formatDeviceLabel(reqUa, reqIp),
+          model: '',
+          ip: reqIp,
+          screen: '',
+          tokenHash: hashToken(issuedToken),
+          createdAt: Date.now(),
+          lastUsedAt: Date.now()
+        };
+        saveTrustedDevices();
+      }
 
       const client = createWsClient(
         socket,
@@ -540,6 +724,32 @@ function createLanServer(options = {}) {
           if (!msg || typeof msg !== 'object') return;
           if (msg.type === 'PING') {
             client.sendJson({ type: 'PONG' });
+            return;
+          }
+          if (msg.type === 'DEVICE_INFO') {
+            if (matchedDeviceId && trustedDevices[matchedDeviceId]) {
+              const entry = trustedDevices[matchedDeviceId];
+              const nextModel = sanitizeDeviceText(msg.model, 48);
+              const nextScreen = /^\d{2,5}x\d{2,5}$/.test(String(msg.screen || '')) ? String(msg.screen) : '';
+              if (nextModel) {
+                entry.model = nextModel;
+                entry.name = formatDeviceLabel(reqUa, reqIp, nextModel);
+              }
+              if (nextScreen) {
+                entry.screen = nextScreen;
+              }
+              saveTrustedDevices();
+              notifyExtServerInfo();
+            }
+            return;
+          }
+          if (msg.type === 'UNPAIR') {
+            if (matchedDeviceId && trustedDevices[matchedDeviceId]) {
+              delete trustedDevices[matchedDeviceId];
+              saveTrustedDevices();
+              notifyExtServerInfo();
+            }
+            client.close(1000);
             return;
           }
           if (
@@ -560,11 +770,18 @@ function createLanServer(options = {}) {
         () => {
           mobileClients.delete(client);
           notifyExtMobileCount();
+          if (client.isTrustedDevice) notifyExtServerInfo();
         }
       );
 
+      client.deviceId = matchedDeviceId || '';
+      client.isTrustedDevice = Boolean(authByToken || issuedToken);
       mobileClients.add(client);
       notifyExtMobileCount();
+      if (client.isTrustedDevice) notifyExtServerInfo();
+      if (issuedToken) {
+        client.sendJson({ type: 'DEVICE_TRUSTED', token: issuedToken, deviceId: matchedDeviceId });
+      }
       client.sendJson({ type: 'EXT_STATUS', connected: Boolean(extClient) });
       if (lastStateUpdate) {
         client.sendJson(lastStateUpdate);

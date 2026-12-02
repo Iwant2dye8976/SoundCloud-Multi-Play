@@ -71,6 +71,10 @@ const lanQrSvgEl = document.getElementById('lan-qr-svg');
 const lanPinEl = document.getElementById('lan-pin');
 const lanUrlBtn = document.getElementById('lan-url-btn');
 const lanUrlTextEl = document.getElementById('lan-url-text');
+const lanDevicesEl = document.getElementById('lan-devices');
+const lanDevicesTitleEl = document.getElementById('lan-devices-title');
+const lanDevicesListEl = document.getElementById('lan-devices-list');
+const lanForgetBtn = document.getElementById('lan-forget-btn');
 const lanOfflineEl = document.getElementById('lan-offline');
 const lanOfflineTextEl = document.getElementById('lan-offline-text');
 const lanCopySetupBtn = document.getElementById('lan-copy-setup-btn');
@@ -83,6 +87,7 @@ let lastTabsRenderKey = '';
 let lastRenderedTrackUrl = '';
 let lastRenderedTrackTitle = '';
 let lastLanQrUrl = '';
+let lastLanDevicesKey = '';
 let lanUrlCopyTimer = null;
 let lanSetupCopyTimer = null;
 let latestLanUrl = '';
@@ -844,6 +849,89 @@ async function fetchLocalServerInfo(port = 3847) {
   }
 }
 
+function formatRelativeTime(ts) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - Number(ts || 0)) / 1000));
+  if (diffSec < 60) return 'Active recently';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
+
+function renderLanDevices(devices, trustedCount) {
+  if (!lanDevicesEl || !lanDevicesListEl) return;
+  const list = Array.isArray(devices) ? devices : [];
+  const count = Math.max(list.length, Number(trustedCount || 0));
+
+  if (count <= 0) {
+    lanDevicesEl.classList.add('hidden');
+    if (lastLanDevicesKey !== '') {
+      lastLanDevicesKey = '';
+      lanDevicesListEl.replaceChildren();
+    }
+    return;
+  }
+
+  lanDevicesEl.classList.remove('hidden');
+  if (lanDevicesTitleEl) {
+    lanDevicesTitleEl.textContent = `Remembered devices (${count})`;
+  }
+
+  const nextKey = list
+    .map((d) => `${d.id}:${d.name}:${d.ip || ''}:${d.screen || ''}:${d.online ? 1 : 0}:${d.lastUsedAt}`)
+    .join('|');
+  if (nextKey === lastLanDevicesKey) return;
+  lastLanDevicesKey = nextKey;
+
+  const nodes = list.map((dev) => {
+    const row = document.createElement('div');
+    row.className = `lan-device-item${dev.online ? ' online' : ''}`;
+
+    const info = document.createElement('div');
+    info.className = 'lan-device-info';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'lan-device-name';
+    nameEl.textContent = dev.name || 'Remote device';
+    const detailParts = [dev.name || 'Remote device'];
+    if (dev.ip) detailParts.push(dev.ip);
+    if (dev.screen) detailParts.push(dev.screen);
+    nameEl.title = detailParts.join(' · ');
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'lan-device-meta';
+    const metaParts = [dev.online ? 'Online' : (dev.lastUsedAt ? formatRelativeTime(dev.lastUsedAt) : 'Remembered')];
+    if (dev.ip) metaParts.push(dev.ip);
+    if (dev.screen) metaParts.push(dev.screen);
+    metaEl.textContent = metaParts.join(' · ');
+
+    info.appendChild(nameEl);
+    info.appendChild(metaEl);
+
+    const forgetBtn = document.createElement('button');
+    forgetBtn.type = 'button';
+    forgetBtn.className = 'lan-device-forget';
+    forgetBtn.textContent = 'Forget';
+    forgetBtn.dataset.deviceId = dev.id;
+    forgetBtn.addEventListener('click', async () => {
+      try {
+        await chrome.runtime?.sendMessage?.({ type: 'LAN_FORGET_DEVICE', deviceId: dev.id });
+      } catch {
+        // Ignore
+      }
+      await refreshLanStatus();
+    });
+
+    row.appendChild(info);
+    row.appendChild(forgetBtn);
+    return row;
+  });
+
+  lanDevicesListEl.replaceChildren(...nodes);
+}
+
 function renderLanState({ lanEnabled, connected, mobileCount, serverInfo, nativeError, extensionId }) {
   if (!lanCardEl || !lanToggleEl) return;
   if (extensionId) latestExtId = extensionId;
@@ -880,7 +968,10 @@ function renderLanState({ lanEnabled, connected, mobileCount, serverInfo, native
         // Ignore QR render errors
       }
     }
+    const trustedCount = Number(serverInfo.trustedDeviceCount || 0);
+    renderLanDevices(serverInfo.trustedDevices || [], trustedCount);
   } else {
+    renderLanDevices([], 0);
     lanStatusEl.textContent = 'Server offline';
     lanPairingEl.classList.add('hidden');
     lanOfflineEl.classList.remove('hidden');
@@ -987,6 +1078,15 @@ lanUrlBtn?.addEventListener('click', async () => {
   } catch {
     // Ignore clipboard failure
   }
+});
+
+lanForgetBtn?.addEventListener('click', async () => {
+  try {
+    await chrome.runtime?.sendMessage?.({ type: 'LAN_FORGET_DEVICES' });
+  } catch {
+    // Ignore
+  }
+  await refreshLanStatus();
 });
 
 async function init() {

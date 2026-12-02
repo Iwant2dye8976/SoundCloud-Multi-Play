@@ -439,6 +439,14 @@
       }
     }
 
+    if (typeof mediaSessionHandlers.seekto === 'function') {
+      const durSec = getPlayerState().durationSec;
+      if (durSec > 0) {
+        mediaSessionHandlers.seekto({ seekTime: clamped * durSec });
+        return true;
+      }
+    }
+
     const wrapper = document.querySelector('.playbackTimeline__progressWrapper');
     if (!wrapper) return false;
     const rect = wrapper.getBoundingClientRect();
@@ -683,6 +691,15 @@
 
     if (sec >= 5) {
       const prev = savedProgress[cleanUrl];
+      const isRestoringTrack =
+        manualSeekTrackUrl !== cleanUrl &&
+        prev &&
+        prev.timeSec >= 5 &&
+        prev.timeSec < dur - 5 &&
+        (!restoredTracks.has(cleanUrl) || restoreSeekAttempts.has(cleanUrl));
+      if (isRestoringTrack && sec < prev.timeSec - 5) {
+        return;
+      }
       const sig = `${cleanUrl}:${sec}:1`;
       if (!prev || Math.abs(prev.timeSec - sec) >= 2 || normalizeTrackUrl(lastPlayed?.trackUrl) !== cleanUrl) {
         const entry = {
@@ -1010,6 +1027,10 @@
     processPendingResume();
   }
 
+  function needsRestoreSeek(currentSec, savedSec) {
+    return currentSec <= 4 || (savedSec >= 15 && currentSec < Math.min(savedSec - 10, 15));
+  }
+
   function maybeRestoreProgress() {
     if (!savedProgressLoaded && !pendingResume) return;
 
@@ -1062,9 +1083,13 @@
       return;
     }
 
-    if (state.currentTimeSec <= 4) {
+    const shouldSeekToSaved =
+      state.currentTimeSec <= 4 ||
+      (restoreSeekAttempts.has(cleanUrl) && needsRestoreSeek(state.currentTimeSec, entry.timeSec));
+
+    if (shouldSeekToSaved) {
       const attempts = restoreSeekAttempts.get(cleanUrl) || 0;
-      if (attempts >= 5) {
+      if (attempts >= 10) {
         restoredTracks.add(cleanUrl);
         restoreSeekAttempts.delete(cleanUrl);
         return;
@@ -1076,12 +1101,21 @@
 
       setTimeout(() => {
         const cur = getPlayerState();
-        if (!cur.hasTrack || normalizeTrackUrl(cur.trackUrl) !== cleanUrl || !cur.isPlaying) {
-          restoredTracks.delete(cleanUrl);
+        if (
+          !cur.hasTrack ||
+          normalizeTrackUrl(cur.trackUrl) !== cleanUrl ||
+          !cur.isPlaying ||
+          manualSeekTrackUrl === cleanUrl
+        ) {
+          if (manualSeekTrackUrl === cleanUrl) {
+            restoredTracks.add(cleanUrl);
+          } else {
+            restoredTracks.delete(cleanUrl);
+          }
           restoreSeekAttempts.delete(cleanUrl);
           return;
         }
-        if (cur.currentTimeSec <= 4) {
+        if (needsRestoreSeek(cur.currentTimeSec, entry.timeSec)) {
           const ok = seekToRatio(ratio);
           setTimeout(() => {
             const after = getPlayerState();
@@ -1089,8 +1123,9 @@
               after.hasTrack &&
               after.isPlaying &&
               normalizeTrackUrl(after.trackUrl) === cleanUrl &&
-              after.currentTimeSec <= 4 &&
-              (restoreSeekAttempts.get(cleanUrl) || 0) < 5
+              manualSeekTrackUrl !== cleanUrl &&
+              needsRestoreSeek(after.currentTimeSec, entry.timeSec) &&
+              (restoreSeekAttempts.get(cleanUrl) || 0) < 10
             ) {
               restoredTracks.delete(cleanUrl);
               if (ok) maybeRestoreProgress();

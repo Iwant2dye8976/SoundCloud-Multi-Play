@@ -544,3 +544,144 @@ test('lan-server exposes HTTPS endpoint with self-signed cert and https:// pairi
   assert.equal(res.statusCode, 200);
   assert.match(res.body, /SoundCloud Remote/);
 });
+
+test('lan-server issues persistent trusted device token that survives server restart and supports UNPAIR and FORGET_ALL_DEVICES', async (t) => {
+  const os = require('node:os');
+  const tmpFile = path.join(os.tmpdir(), `sc-trusted-test-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+  t.after(() => {
+    try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+  });
+
+  // 1. Start server #1 with PIN 111222, pair with remember=1
+  const s1 = createLanServer({ port: 0, https: false, pin: '111222', lanIp: '127.0.0.1', trustedDevicesPath: tmpFile });
+  const info1 = await s1.start();
+
+  const ext1 = await connectRawWs(info1.port, '/ext');
+  const extInit = await ext1.nextMessage();
+  assert.equal(extInit.type, 'SERVER_INFO');
+  assert.equal(extInit.trustedDeviceCount, 0);
+
+  const mob1 = await connectRawWs(info1.port, '/mobile?pin=111222&remember=1');
+  const trustedMsg = await mob1.nextMessage();
+  assert.equal(trustedMsg.type, 'DEVICE_TRUSTED');
+  assert.ok(trustedMsg.token && trustedMsg.token.length >= 32);
+
+  // Extension receives updated trustedDeviceCount
+  let gotUpdatedCount = false;
+  for (let i = 0; i < 4; i++) {
+    const m = await ext1.nextMessage();
+    if (m.type === 'SERVER_INFO' && m.trustedDeviceCount === 1) {
+      gotUpdatedCount = true;
+      break;
+    }
+  }
+  assert.equal(gotUpdatedCount, true);
+
+  mob1.close();
+  ext1.close();
+  await new Promise((resolve) => s1.server.close(resolve));
+
+  // 2. Restart server #2 with a DIFFERENT PIN (999888) using the same trustedDevicesPath
+  const s2 = createLanServer({ port: 0, https: false, pin: '999888', lanIp: '127.0.0.1', trustedDevicesPath: tmpFile });
+  const info2 = await s2.start();
+  t.after(() => new Promise((resolve) => s2.server.close(resolve)));
+  assert.equal(info2.trustedDeviceCount, 1);
+
+  // Reconnect using the saved token (no PIN)
+  const mob2 = await connectRawWs(info2.port, `/mobile?token=${encodeURIComponent(trustedMsg.token)}`);
+  const statusMsg = await mob2.nextMessage();
+  assert.equal(statusMsg.type, 'EXT_STATUS');
+
+  // Reconnecting with both PIN + existing token (e.g. Desktop site reload) reuses the existing device instead of duplicating
+  const mob2Dup = await connectRawWs(
+    info2.port,
+    `/mobile?pin=999888&token=${encodeURIComponent(trustedMsg.token)}&remember=1`
+  );
+  const reusedMsg = await mob2Dup.nextMessage();
+  assert.equal(reusedMsg.type, 'DEVICE_TRUSTED');
+  assert.equal(reusedMsg.deviceId, trustedMsg.deviceId);
+  mob2Dup.close();
+
+  // 3. Pair a second device, send DEVICE_INFO, and test UNPAIR on mob2
+  const mob3 = await connectRawWs(info2.port, '/mobile?pin=999888&remember=1');
+  const trustedMsg3 = await mob3.nextMessage();
+  assert.equal(trustedMsg3.type, 'DEVICE_TRUSTED');
+  mob3.sendJson({ type: 'DEVICE_INFO', model: 'Pixel 8', screen: '412x915' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Verify trustedDevices metadata (model, ip, screen, online) is exposed in /api/info
+  const apiInfo = await httpGet(`http://127.0.0.1:${info2.port}/api/info`);
+  const parsedApiInfo = JSON.parse(apiInfo.body);
+  assert.equal(parsedApiInfo.trustedDeviceCount, 2);
+  assert.equal(parsedApiInfo.trustedDevices.length, 2);
+  const dev3Info = parsedApiInfo.trustedDevices.find((d) => d.id === trustedMsg3.deviceId);
+  assert.ok(dev3Info);
+  assert.equal(dev3Info.model, 'Pixel 8');
+  assert.equal(dev3Info.screen, '412x915');
+  assert.equal(dev3Info.ip, '127.0.0.1');
+  assert.equal(dev3Info.online, true);
+  assert.match(dev3Info.name, /Pixel 8/);
+  assert.equal(dev3Info.tokenHash, undefined);
+  mob3.close();
+
+  mob2.sendJson({ type: 'UNPAIR' });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // mob2's token is now rejected (401)
+  await assert.rejects(
+    connectRawWs(info2.port, `/mobile?token=${encodeURIComponent(trustedMsg.token)}`),
+    /401/
+  );
+
+  // 4. Pair a third device and test FORGET_DEVICE (specific device only)
+  const mob4 = await connectRawWs(info2.port, '/mobile?pin=999888&remember=1');
+  const trustedMsg4 = await mob4.nextMessage();
+  assert.equal(trustedMsg4.type, 'DEVICE_TRUSTED');
+
+  const mob3Reconnect = await connectRawWs(info2.port, `/mobile?token=${encodeURIComponent(trustedMsg3.token)}`);
+  const ext2 = await connectRawWs(info2.port, '/ext');
+  await ext2.nextMessage(); // SERVER_INFO
+
+  ext2.sendJson({ type: 'FORGET_DEVICE', deviceId: trustedMsg4.deviceId });
+  let afterSingleForget = null;
+  for (let i = 0; i < 15; i++) {
+    const m = await ext2.nextMessage();
+    if (m.type === 'SERVER_INFO' && m.trustedDeviceCount === 1) {
+      afterSingleForget = m;
+      break;
+    }
+  }
+  assert.ok(afterSingleForget);
+  assert.equal(afterSingleForget.trustedDevices.length, 1);
+  assert.equal(afterSingleForget.trustedDevices[0].id, trustedMsg3.deviceId);
+
+  // mob4's token is rejected (401), while mob3's token still works
+  await assert.rejects(
+    connectRawWs(info2.port, `/mobile?token=${encodeURIComponent(trustedMsg4.token)}`),
+    /401/
+  );
+  const mob3StillOk = await connectRawWs(info2.port, `/mobile?token=${encodeURIComponent(trustedMsg3.token)}`);
+  mob3StillOk.close();
+
+  // 5. FORGET_ALL_DEVICES clears remaining devices
+  ext2.sendJson({ type: 'FORGET_ALL_DEVICES' });
+  let afterForget = null;
+  for (let i = 0; i < 15; i++) {
+    const m = await ext2.nextMessage();
+    if (m.type === 'SERVER_INFO' && m.trustedDeviceCount === 0) {
+      afterForget = m;
+      break;
+    }
+  }
+  assert.ok(afterForget);
+  assert.equal(afterForget.trustedDeviceCount, 0);
+  assert.equal(afterForget.trustedDevices.length, 0);
+
+  await assert.rejects(
+    connectRawWs(info2.port, `/mobile?token=${encodeURIComponent(trustedMsg3.token)}`),
+    /401/
+  );
+  mob4.close();
+  mob3Reconnect.close();
+  ext2.close();
+});
