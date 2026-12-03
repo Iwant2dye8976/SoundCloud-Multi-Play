@@ -855,7 +855,6 @@ kbd {
   border-radius: var(--radius-card);
   padding: 11px 13px;
   box-shadow: var(--shadow-card);
-}
   display: flex;
   flex-direction: column;
   gap: 10px;
