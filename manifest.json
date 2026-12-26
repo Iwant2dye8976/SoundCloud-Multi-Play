@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SoundCloud Multi-Play",
-  "version": "1.10.1",
+  "version": "1.10.2",
   "description": "Allow SoundCloud to keep playing across tabs and devices, with mini-player controls, progress bar, track downloader, and LAN mobile remote.",
   "permissions": [
     "storage",

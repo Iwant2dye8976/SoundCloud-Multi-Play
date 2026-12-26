@@ -439,44 +439,55 @@
       }
     }
 
-    if (typeof mediaSessionHandlers.seekto === 'function') {
-      const durSec = getPlayerState().durationSec;
-      if (durSec > 0) {
-        mediaSessionHandlers.seekto({ seekTime: clamped * durSec });
+    const wrapper = document.querySelector('.playbackTimeline__progressWrapper');
+    if (wrapper) {
+      const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(wrapper) : null;
+      const isHidden = style && (style.display === 'none' || style.visibility === 'hidden');
+      const rect = isHidden ? null : wrapper.getBoundingClientRect();
+      if (rect && rect.width > 0) {
+        const clientX = rect.left + clamped * rect.width;
+        const clientY = rect.top + rect.height / 2;
+
+        wrapper.dispatchEvent(new MouseEvent('mousedown', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 1,
+          clientX,
+          clientY
+        }));
+        wrapper.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 1,
+          clientX,
+          clientY
+        }));
+        document.dispatchEvent(new MouseEvent('mouseup', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 0,
+          clientX,
+          clientY
+        }));
         return true;
       }
     }
 
-    const wrapper = document.querySelector('.playbackTimeline__progressWrapper');
-    if (!wrapper) return false;
-    const rect = wrapper.getBoundingClientRect();
-    if (!rect.width) return false;
+    if (typeof mediaSessionHandlers.seekto === 'function') {
+      const durSec = getPlayerState().durationSec;
+      if (durSec > 0) {
+        mediaSessionHandlers.seekto({ seekTime: clamped * durSec, fastSeek: false });
+        return true;
+      }
+    }
 
-    const clientX = rect.left + clamped * rect.width;
-    const clientY = rect.top + rect.height / 2;
-
-    wrapper.dispatchEvent(new MouseEvent('mousedown', {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX,
-      clientY
-    }));
-    wrapper.dispatchEvent(new MouseEvent('mousemove', {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX,
-      clientY
-    }));
-    document.dispatchEvent(new MouseEvent('mouseup', {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX,
-      clientY
-    }));
-    return true;
+    return false;
   }
 
   function setVolumeLevel(level) {

@@ -1284,3 +1284,28 @@ test('content-main does not overwrite saved progress with 5s when long-paused st
   const updatedSave = h.postedMessages.find((m) => m.type === 'SAVE_PROGRESS' && m.entry?.timeSec === 93);
   assert.ok(updatedSave);
 });
+
+test('content-main seekRatio prefers visible progressWrapper and falls back to seekto with fastSeek false when hidden', () => {
+  const h = loadContentMainHarness();
+  h.progressWrap.setAttribute('aria-valuenow', '10');
+  h.progressWrap.setAttribute('aria-valuemax', '200');
+
+  const seekToCalls = [];
+  h.winObj.navigator.mediaSession.setActionHandler('seekto', (details) => seekToCalls.push(details));
+
+  // Visible wrapper: dispatches mouse events directly on progressWrapper instead of seekto
+  h.winObj.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  h.wrapperEvents.length = 0;
+  h.sendBridgeMessage({ type: 'PLAYER_COMMAND', command: 'seekRatio', value: 0.25, requestId: 1 });
+  assert.equal(seekToCalls.length, 0);
+  assert.equal(h.wrapperEvents[0]?.type, 'mousedown');
+  assert.equal(h.wrapperEvents[0]?.button, 0);
+  assert.equal(h.wrapperEvents[0]?.clientX, 250);
+
+  // Hidden wrapper (e.g. SoundCloud newer player layout): falls back to seekto with fastSeek: false
+  h.winObj.getComputedStyle = () => ({ display: 'block', visibility: 'hidden' });
+  h.wrapperEvents.length = 0;
+  h.sendBridgeMessage({ type: 'PLAYER_COMMAND', command: 'seekRatio', value: 0.5, requestId: 2 });
+  assert.equal(h.wrapperEvents.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(seekToCalls)), [{ seekTime: 100, fastSeek: false }]);
+});
