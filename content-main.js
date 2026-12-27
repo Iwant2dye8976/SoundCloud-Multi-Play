@@ -25,6 +25,7 @@
   let pendingResume = null;
   let pendingSeekTargetSec = 0;
   let pendingSeekUntil = 0;
+  const trackedMediaEls = [];
   const mediaSessionHandlers = {};
   let mediaPositionState = null;
   let mediaPositionUpdatedAt = 0;
@@ -389,7 +390,7 @@
       const elapsed = isPlaying && rate > 0 ? posAgeSec * rate : 0;
       const msPos = Math.min(durationSec, Math.max(0, mediaPositionState.position + elapsed));
       const hasDomNow = (Number.isFinite(ariaNow) && ariaNow >= 0) || hasDomTimePassed;
-      if (Math.abs(msPos - currentTimeSec) <= 3 || (!hasDomNow && posAgeSec <= 5)) {
+      if (!hasDomNow && posAgeSec <= 5) {
         currentTimeSec = msPos;
       }
     }
@@ -426,16 +427,73 @@
     };
   }
 
-  function seekToRatio(ratio) {
-    const clamped = Math.min(1, Math.max(0, Number(ratio) || 0));
+  function rememberMediaElement(el) {
+    if (!el || typeof el !== 'object' || typeof el.currentTime !== 'number') return;
+    const idx = trackedMediaEls.indexOf(el);
+    if (idx !== -1) trackedMediaEls.splice(idx, 1);
+    trackedMediaEls.unshift(el);
+    if (trackedMediaEls.length > 6) trackedMediaEls.length = 6;
+  }
+
+  function getActiveMediaElement(expectedDurationSec) {
+    let fallbackPlaying = null;
+    for (const el of trackedMediaEls) {
+      if (!el || el.ended) continue;
+      const dur = el.duration;
+      if (!Number.isFinite(dur) || dur <= 0) continue;
+      if (expectedDurationSec > 0) {
+        if (Math.abs(dur - expectedDurationSec) <= 3) {
+          if (!el.paused) return el;
+          if (!fallbackPlaying) fallbackPlaying = el;
+        }
+      } else if (!el.paused) {
+        return el;
+      }
+    }
+    return fallbackPlaying;
+  }
+
+  function isMediaTimeSeekable(el, targetSec) {
+    try {
+      const seekable = el?.seekable;
+      if (!seekable || !seekable.length) return true;
+      for (let i = 0; i < seekable.length; i++) {
+        if (targetSec >= seekable.start(i) - 0.5 && targetSec <= seekable.end(i) + 0.5) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  function seekToSeconds(targetSec) {
+    const state = getPlayerState();
+    const durSec = state.durationSec;
+    if (!(durSec > 0)) return false;
+
+    const clampedSec = Math.min(durSec, Math.max(0, Number(targetSec) || 0));
+    const ratio = clampedSec / durSec;
+
     const player = window.__sc_players?.current;
     if (player && typeof player.seek === 'function') {
       const durMs = typeof player.getDuration === 'function'
         ? player.getDuration()
-        : getPlayerState().durationSec * 1000;
+        : durSec * 1000;
       if (durMs > 0) {
-        player.seek(Math.round(clamped * durMs));
+        player.seek(Math.round(ratio * durMs));
         return true;
+      }
+    }
+
+    const mediaEl = getActiveMediaElement(durSec);
+    if (mediaEl && isMediaTimeSeekable(mediaEl, clampedSec)) {
+      try {
+        mediaEl.currentTime = clampedSec;
+        return true;
+      } catch {
+        // Fall through to DOM / MediaSession seek
       }
     }
 
@@ -445,19 +503,10 @@
       const isHidden = style && (style.display === 'none' || style.visibility === 'hidden');
       const rect = isHidden ? null : wrapper.getBoundingClientRect();
       if (rect && rect.width > 0) {
-        const clientX = rect.left + clamped * rect.width;
+        const clientX = rect.left + ratio * rect.width;
         const clientY = rect.top + rect.height / 2;
 
         wrapper.dispatchEvent(new MouseEvent('mousedown', {
-          bubbles: true,
-          cancelable: true,
-          view: window,
-          button: 0,
-          buttons: 1,
-          clientX,
-          clientY
-        }));
-        wrapper.dispatchEvent(new MouseEvent('mousemove', {
           bubbles: true,
           cancelable: true,
           view: window,
@@ -480,9 +529,57 @@
     }
 
     if (typeof mediaSessionHandlers.seekto === 'function') {
-      const durSec = getPlayerState().durationSec;
-      if (durSec > 0) {
-        mediaSessionHandlers.seekto({ seekTime: clamped * durSec, fastSeek: false });
+      mediaSessionHandlers.seekto({ seekTime: clampedSec, fastSeek: false });
+      return true;
+    }
+
+    return false;
+  }
+
+  function seekToRatio(ratio) {
+    const clamped = Math.min(1, Math.max(0, Number(ratio) || 0));
+    const player = window.__sc_players?.current;
+    if (player && typeof player.seek === 'function') {
+      const durMs = typeof player.getDuration === 'function'
+        ? player.getDuration()
+        : getPlayerState().durationSec * 1000;
+      if (durMs > 0) {
+        player.seek(Math.round(clamped * durMs));
+        return true;
+      }
+    }
+
+    const durSec = getPlayerState().durationSec;
+    if (durSec > 0) {
+      return seekToSeconds(clamped * durSec);
+    }
+
+    const wrapper = document.querySelector('.playbackTimeline__progressWrapper');
+    if (wrapper) {
+      const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(wrapper) : null;
+      const isHidden = style && (style.display === 'none' || style.visibility === 'hidden');
+      const rect = isHidden ? null : wrapper.getBoundingClientRect();
+      if (rect && rect.width > 0) {
+        const clientX = rect.left + clamped * rect.width;
+        const clientY = rect.top + rect.height / 2;
+        wrapper.dispatchEvent(new MouseEvent('mousedown', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 1,
+          clientX,
+          clientY
+        }));
+        document.dispatchEvent(new MouseEvent('mouseup', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 0,
+          clientX,
+          clientY
+        }));
         return true;
       }
     }
@@ -567,12 +664,41 @@
       case 'setVolume':
         setVolumeLevel(value);
         break;
+      case 'seekToSec': {
+        const st = getPlayerState();
+        if (st.durationSec > 0) {
+          const targetSec = Math.min(st.durationSec, Math.max(0, Number(value) || 0));
+          if (st.trackUrl) {
+            const clean = normalizeTrackUrl(st.trackUrl);
+            manualSeekTrackUrl = clean;
+            restoredTracks.add(clean);
+          }
+          if (mediaPositionState) {
+            mediaPositionState = {
+              ...mediaPositionState,
+              position: targetSec
+            };
+            mediaPositionUpdatedAt = Date.now();
+          }
+          seekToSeconds(targetSec);
+          setTimeout(persistCurrentProgress, 150);
+        }
+        break;
+      }
       case 'seekRatio': {
         const st = getPlayerState();
+        const clamped = Math.min(1, Math.max(0, Number(value) || 0));
         if (st.trackUrl) {
           const clean = normalizeTrackUrl(st.trackUrl);
           manualSeekTrackUrl = clean;
           restoredTracks.add(clean);
+        }
+        if (mediaPositionState && st.durationSec > 0) {
+          mediaPositionState = {
+            ...mediaPositionState,
+            position: clamped * st.durationSec
+          };
+          mediaPositionUpdatedAt = Date.now();
         }
         seekToRatio(value);
         setTimeout(persistCurrentProgress, 150);
@@ -592,14 +718,34 @@
           const targetSec = Math.min(state.durationSec, Math.max(0, baseSec + delta));
           pendingSeekTargetSec = targetSec;
           pendingSeekUntil = now + 1200;
+          if (mediaPositionState) {
+            mediaPositionState = {
+              ...mediaPositionState,
+              position: targetSec
+            };
+            mediaPositionUpdatedAt = Date.now();
+          }
 
           const player = window.__sc_players?.current;
           if (player && typeof player.seek === 'function') {
             player.seek(Math.round(targetSec * 1000));
-          } else if (typeof mediaSessionHandlers.seekto === 'function') {
-            mediaSessionHandlers.seekto({ seekTime: targetSec });
           } else {
-            seekToRatio(targetSec / state.durationSec);
+            const mediaEl = getActiveMediaElement(state.durationSec);
+            if (mediaEl && isMediaTimeSeekable(mediaEl, targetSec)) {
+              try {
+                mediaEl.currentTime = targetSec;
+              } catch {
+                if (typeof mediaSessionHandlers.seekto === 'function') {
+                  mediaSessionHandlers.seekto({ seekTime: targetSec });
+                } else {
+                  seekToRatio(targetSec / state.durationSec);
+                }
+              }
+            } else if (typeof mediaSessionHandlers.seekto === 'function') {
+              mediaSessionHandlers.seekto({ seekTime: targetSec });
+            } else {
+              seekToRatio(targetSec / state.durationSec);
+            }
           }
           setTimeout(persistCurrentProgress, 150);
         }
@@ -874,6 +1020,7 @@
   const origMediaPlay = HTMLMediaElement.prototype.play;
   if (origMediaPlay) {
     HTMLMediaElement.prototype.play = function () {
+      rememberMediaElement(this);
       const result = origMediaPlay.apply(this, arguments);
       if (result && typeof result.then === 'function') {
         watchMediaPlayPromise(result);

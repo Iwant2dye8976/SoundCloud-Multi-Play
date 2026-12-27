@@ -80,6 +80,9 @@ let lastTabsKey = '';
 let lastRenderedTrackUrl = '';
 let copyResetTimer = null;
 let isDraggingSeek = false;
+let activeSeekPointerId = null;
+let pendingDragRatio = null;
+let pendingSeekTarget = null;
 let seekLockUntil = 0;
 let isDraggingVolume = false;
 let volumeSendTimer = null;
@@ -101,9 +104,13 @@ function formatTime(totalSec) {
   return `${m}:${ss}`;
 }
 
-function setProgressVisual(pct) {
+function setProgressVisual(pct, timeText) {
   const clamped = Math.min(100, Math.max(0, pct));
   progressRangeEl.style.setProperty('--progress', `${clamped}%`);
+  progressRangeEl.setAttribute('aria-valuenow', String(Math.round(clamped)));
+  if (timeText !== undefined) {
+    progressRangeEl.setAttribute('aria-valuetext', timeText);
+  }
 }
 
 function setVolumeVisual(pct) {
@@ -323,16 +330,28 @@ function renderState(state, lastPlayed = null) {
   const nextTrackUrl = cleanTrackUrl(state.trackUrl);
   if (nextTrackUrl !== lastRenderedTrackUrl) {
     lastRenderedTrackUrl = nextTrackUrl;
+    seekLockUntil = 0;
+    pendingSeekTarget = null;
     resetCopyButton();
   }
   btnCopy.disabled = !nextTrackUrl;
 
-  if (!isDraggingSeek && Date.now() > seekLockUntil) {
+  const now = Date.now();
+  if (!isDraggingSeek && seekLockUntil > now && pendingSeekTarget !== null) {
+    if (Math.abs((state.currentTimeSec || 0) - pendingSeekTarget) <= 2) {
+      seekLockUntil = 0;
+      pendingSeekTarget = null;
+    }
+  } else if (now > seekLockUntil) {
+    pendingSeekTarget = null;
+  }
+
+  if (!isDraggingSeek && now > seekLockUntil) {
     const ratio = state.durationSec > 0 ? state.currentTimeSec / state.durationSec : 0;
-    const val = Math.round(Math.min(1, Math.max(0, ratio)) * 10000);
-    progressRangeEl.value = String(val);
-    setProgressVisual(val / 100);
-    timePassedEl.textContent = state.currentTimeText || formatTime(state.currentTimeSec);
+    const pct = Math.min(100, Math.max(0, ratio * 100));
+    const displayTime = state.currentTimeText || formatTime(state.currentTimeSec);
+    setProgressVisual(pct, displayTime);
+    timePassedEl.textContent = displayTime;
   }
   timeDurationEl.textContent = state.durationText || formatTime(state.durationSec);
 }
@@ -685,11 +704,26 @@ btnDisconnect.addEventListener('click', () => {
   showPinView();
 });
 
+function triggerStepSeek(deltaSec) {
+  if (!latestState?.hasTrack) return;
+  if (latestState.durationSec > 0) {
+    const targetSec = Math.min(latestState.durationSec, Math.max(0, (latestState.currentTimeSec || 0) + deltaSec));
+    latestState.currentTimeSec = targetSec;
+    pendingSeekTarget = targetSec;
+    seekLockUntil = Date.now() + 1200;
+    const pct = (targetSec / latestState.durationSec) * 100;
+    const timeText = formatTime(targetSec);
+    setProgressVisual(pct, timeText);
+    timePassedEl.textContent = timeText;
+  }
+  sendCommand('seekDelta', deltaSec);
+}
+
 btnShuffle.addEventListener('click', () => sendCommand('toggleShuffle'));
 btnPrev.addEventListener('click', () => sendCommand('prev'));
-btnBack10.addEventListener('click', () => sendCommand('seekDelta', -10));
+btnBack10.addEventListener('click', () => triggerStepSeek(-10));
 btnPlay.addEventListener('click', () => sendCommand('togglePlay'));
-btnFwd10.addEventListener('click', () => sendCommand('seekDelta', 10));
+btnFwd10.addEventListener('click', () => triggerStepSeek(10));
 btnNext.addEventListener('click', () => sendCommand('next'));
 btnRepeat.addEventListener('click', () => sendCommand('toggleRepeat'));
 btnMute.addEventListener('click', () => sendCommand('toggleMute'));
@@ -720,20 +754,78 @@ playUrlFormEl?.addEventListener('submit', (e) => {
   playUrlInputEl.blur();
 });
 
-progressRangeEl.addEventListener('input', () => {
-  isDraggingSeek = true;
-  const val = Number(progressRangeEl.value);
-  setProgressVisual(val / 100);
-  if (latestState?.durationSec > 0) {
-    timePassedEl.textContent = formatTime((val / 10000) * latestState.durationSec);
+function getSeekRatioFromClientX(clientX) {
+  const rect = progressRangeEl.getBoundingClientRect();
+  if (!rect || !(rect.width > 0)) return 0;
+  return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+}
+
+function previewSeekRatio(ratio) {
+  const clamped = Math.min(1, Math.max(0, ratio));
+  pendingDragRatio = clamped;
+  const dur = latestState?.durationSec || 0;
+  const timeText = dur > 0 ? formatTime(clamped * dur) : '0:00';
+  setProgressVisual(clamped * 100, timeText);
+  if (dur > 0) {
+    timePassedEl.textContent = timeText;
   }
+}
+
+function cancelSeekDrag() {
+  isDraggingSeek = false;
+  activeSeekPointerId = null;
+  pendingDragRatio = null;
+  progressRangeEl.classList.remove('dragging');
+}
+
+progressRangeEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== undefined && e.button !== 0) return;
+  if (!latestState?.hasTrack || !(latestState.durationSec > 0)) return;
+  e.preventDefault();
+  isDraggingSeek = true;
+  activeSeekPointerId = e.pointerId ?? null;
+  progressRangeEl.classList.add('dragging');
+  try {
+    if (e.pointerId !== undefined) progressRangeEl.setPointerCapture?.(e.pointerId);
+  } catch {
+    // Ignore capture errors
+  }
+  previewSeekRatio(getSeekRatioFromClientX(e.clientX));
 });
 
-progressRangeEl.addEventListener('change', () => {
-  const ratio = Number(progressRangeEl.value) / 10000;
-  seekLockUntil = Date.now() + 700;
-  isDraggingSeek = false;
-  sendCommand('seekRatio', ratio);
+progressRangeEl.addEventListener('pointermove', (e) => {
+  if (!isDraggingSeek) return;
+  if (activeSeekPointerId !== null && e.pointerId !== undefined && e.pointerId !== activeSeekPointerId) return;
+  previewSeekRatio(getSeekRatioFromClientX(e.clientX));
+});
+
+progressRangeEl.addEventListener('pointerup', (e) => {
+  if (!isDraggingSeek) return;
+  if (activeSeekPointerId !== null && e.pointerId !== undefined && e.pointerId !== activeSeekPointerId) return;
+  const ratio = Number.isFinite(e.clientX)
+    ? getSeekRatioFromClientX(e.clientX)
+    : (pendingDragRatio ?? 0);
+  const pointerId = activeSeekPointerId;
+  cancelSeekDrag();
+  try {
+    if (pointerId !== null) progressRangeEl.releasePointerCapture?.(pointerId);
+  } catch {
+    // Ignore capture release errors
+  }
+  if (!latestState?.durationSec) return;
+  const targetSec = Math.min(latestState.durationSec, Math.max(0, Math.round(ratio * latestState.durationSec)));
+  const pct = (targetSec / latestState.durationSec) * 100;
+  const timeText = formatTime(targetSec);
+  pendingSeekTarget = targetSec;
+  seekLockUntil = Date.now() + 1200;
+  setProgressVisual(pct, timeText);
+  timePassedEl.textContent = timeText;
+  sendCommand('seekToSec', targetSec);
+});
+
+progressRangeEl.addEventListener('pointercancel', cancelSeekDrag);
+progressRangeEl.addEventListener('lostpointercapture', () => {
+  if (isDraggingSeek) cancelSeekDrag();
 });
 
 volumeRangeEl.addEventListener('input', () => {
@@ -754,7 +846,6 @@ volumeRangeEl.addEventListener('change', () => {
 });
 
 const releaseDrags = () => {
-  isDraggingSeek = false;
   isDraggingVolume = false;
 };
 window.addEventListener('pointerup', releaseDrags);

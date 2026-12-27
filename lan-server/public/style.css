@@ -504,32 +504,69 @@ html, body {
 .progress-section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 
-.progress-range,
+.progress-range {
+  position: relative;
+  width: 100%;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: #2e2e35;
+  overflow: hidden;
+  transition: height 0.12s ease;
+}
+
+.progress-range.dragging .progress-track {
+  height: 8px;
+}
+
+.progress-fill {
+  height: 100%;
+  width: var(--progress, 0%);
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.progress-thumb {
+  position: absolute;
+  top: 50%;
+  left: var(--progress, 0%);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--accent);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: transform 0.12s ease;
+}
+
+.progress-range.dragging .progress-thumb {
+  transform: translate(-50%, -50%) scale(1.15);
+}
+
 .volume-range {
   -webkit-appearance: none;
   appearance: none;
+  flex: 1;
   width: 100%;
   height: 6px;
   border-radius: 999px;
   outline: none;
   cursor: pointer;
-}
-
-.progress-range {
-  background: linear-gradient(
-    to right,
-    var(--accent) 0%,
-    var(--accent) var(--progress, 0%),
-    #2e2e35 var(--progress, 0%),
-    #2e2e35 100%
-  );
-}
-
-.volume-range {
-  flex: 1;
   background: linear-gradient(
     to right,
     #d4d4d8 0%,
@@ -539,7 +576,6 @@ html, body {
   );
 }
 
-.progress-range::-webkit-slider-thumb,
 .volume-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;

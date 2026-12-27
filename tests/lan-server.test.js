@@ -685,3 +685,115 @@ test('lan-server issues persistent trusted device token that survives server res
   mob3Reconnect.close();
   ext2.close();
 });
+
+test('mobile remote custom pointer seek bar sends exact seekToSec and releases lock once caught up', async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '..', 'lan-server', 'public', 'index.html'), 'utf8');
+  assert.match(html, /id="progress-range"/);
+  assert.match(html, /role="slider"/);
+  assert.match(html, /class="progress-fill"/);
+  assert.match(html, /class="progress-thumb"/);
+
+  const appSrc = fs.readFileSync(path.resolve(__dirname, '..', 'lan-server', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const el = createMockElement(id);
+      if (id === 'progress-range') {
+        el.getBoundingClientRect = () => ({ left: 20, top: 0, width: 200, height: 28 });
+      }
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+
+  const sentWs = [];
+  const ctx = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    String,
+    Number,
+    Boolean,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    location: { search: '?pin=123456', protocol: 'http:', host: '192.168.1.50:3847' },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    WebSocket: class MockWebSocket {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+      }
+      addEventListener() {}
+      send(data) {
+        sentWs.push(JSON.parse(data));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    },
+    window: { addEventListener() {} },
+    document: {
+      body: createMockElement('body'),
+      getElementById: getEl,
+      createElement: createMockElement
+    }
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(appSrc, ctx);
+
+  ctx.renderState({
+    hasTrack: true,
+    isPlaying: true,
+    title: 'Remote Mix',
+    artist: 'DJ',
+    trackUrl: 'https://soundcloud.com/dj/remote-mix',
+    currentTimeSec: 15,
+    durationSec: 400,
+    currentTimeText: '0:15',
+    durationText: '6:40'
+  });
+
+  const progressRange = getEl('progress-range');
+  const timePassed = getEl('time-passed');
+
+  // Drag from 25% (clientX=70) to 50% (clientX=120) and release -> sends exact seekToSec: 200
+  await progressRange.dispatch('pointerdown', { button: 0, pointerId: 7, clientX: 70 });
+  assert.equal(timePassed.textContent, '1:40');
+  await progressRange.dispatch('pointermove', { pointerId: 7, clientX: 120 });
+  assert.equal(timePassed.textContent, '3:20');
+  await progressRange.dispatch('pointerup', { pointerId: 7, clientX: 120 });
+
+  assert.deepEqual(sentWs.at(-1), { type: 'PLAYER_COMMAND', command: 'seekToSec', value: 200 });
+
+  // Stale state (15s) keeps locked display at 3:20
+  ctx.renderState({
+    hasTrack: true,
+    isPlaying: true,
+    title: 'Remote Mix',
+    artist: 'DJ',
+    trackUrl: 'https://soundcloud.com/dj/remote-mix',
+    currentTimeSec: 15,
+    durationSec: 400,
+    currentTimeText: '0:15',
+    durationText: '6:40'
+  });
+  assert.equal(timePassed.textContent, '3:20');
+
+  // Once state reports 201s (within 2s of 200s), smart lock releases immediately
+  ctx.renderState({
+    hasTrack: true,
+    isPlaying: true,
+    title: 'Remote Mix',
+    artist: 'DJ',
+    trackUrl: 'https://soundcloud.com/dj/remote-mix',
+    currentTimeSec: 201,
+    durationSec: 400,
+    currentTimeText: '3:21',
+    durationText: '6:40'
+  });
+  assert.equal(timePassed.textContent, '3:21');
+});

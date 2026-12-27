@@ -114,15 +114,22 @@
           </div>
 
           <div class="progress-section">
-            <input
-              type="range"
+            <div
               class="progress-range"
               id="progress-range"
-              min="0"
-              max="10000"
-              value="0"
+              role="slider"
+              tabindex="0"
               aria-label="Track progress"
-            />
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              aria-valuetext="0:00"
+            >
+              <div class="progress-track">
+                <div class="progress-fill"></div>
+              </div>
+              <div class="progress-thumb"></div>
+            </div>
             <div class="time-row">
               <span id="time-passed">0:00</span>
               <span id="time-duration">0:00</span>

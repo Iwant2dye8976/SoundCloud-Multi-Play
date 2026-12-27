@@ -657,7 +657,7 @@ test('popup focuses tab window, avoids redundant tabsBar rebuilds, resets copy e
     'track-title-clone': createFakeElement('span'),
     'track-artist': createFakeElement('div'),
     'focus-tab-btn': createFakeElement('button'),
-    'progress-range': createFakeElement('input', { id: 'progress-range', value: '0' }),
+    'progress-range': createFakeElement('div', { id: 'progress-range', rect: { left: 0, top: 0, width: 200, height: 16 } }),
     'time-passed': createFakeElement('span'),
     'time-duration': createFakeElement('span'),
     'btn-shuffle': createFakeElement('button'),
@@ -1308,4 +1308,214 @@ test('content-main seekRatio prefers visible progressWrapper and falls back to s
   h.sendBridgeMessage({ type: 'PLAYER_COMMAND', command: 'seekRatio', value: 0.5, requestId: 2 });
   assert.equal(h.wrapperEvents.length, 0);
   assert.deepEqual(JSON.parse(JSON.stringify(seekToCalls)), [{ seekTime: 100, fastSeek: false }]);
+});
+
+test('content-main trusts DOM time over drifted mediaPositionState and updates mediaPositionState on seek', () => {
+  const h = loadContentMainHarness();
+  h.progressWrap.setAttribute('aria-valuenow', '67');
+  h.progressWrap.setAttribute('aria-valuemax', '334');
+
+  // Drifted mediaPositionState (65s vs DOM 67s) must NOT pull displayed time back 2s
+  h.winObj.navigator.mediaSession.setPositionState({ duration: 334, position: 65, playbackRate: 1 });
+  let state = h.sendBridgeMessage({ type: 'GET_PLAYER_STATE', requestId: 1 });
+  assert.equal(state.currentTimeSec, 67);
+  assert.equal(state.currentTimeText, '1:07');
+
+  // When DOM time is missing, seekRatio updates mediaPositionState immediately so fallback reads target
+  h.progressWrap.setAttribute('aria-valuenow', '');
+  h.sendBridgeMessage({ type: 'PLAYER_COMMAND', command: 'seekRatio', value: 0.5, requestId: 2 });
+  state = h.sendBridgeMessage({ type: 'GET_PLAYER_STATE', requestId: 3 });
+  assert.ok(state.currentTimeSec >= 167 && state.currentTimeSec < 168);
+});
+
+test('content-main captures playing HTMLMediaElement and uses direct currentTime seekToSec with fallbacks', () => {
+  const h = loadContentMainHarness();
+  h.progressWrap.setAttribute('aria-valuenow', '10');
+  h.progressWrap.setAttribute('aria-valuemax', '300');
+
+  const adEl = {
+    currentTime: 5,
+    duration: 15,
+    paused: false,
+    ended: false,
+    seekable: { length: 1, start: () => 0, end: () => 15 }
+  };
+  const trackEl = {
+    currentTime: 10,
+    duration: 300.2,
+    paused: false,
+    ended: false,
+    seekable: { length: 1, start: () => 0, end: () => 250 }
+  };
+
+  h.winObj.HTMLMediaElement.prototype.play.call(adEl);
+  h.winObj.HTMLMediaElement.prototype.play.call(trackEl);
+
+  // Seek within seekable range hits trackEl.currentTime directly (skips adEl and DOM wrapper)
+  h.wrapperEvents.length = 0;
+  h.sendBridgeMessage({ type: 'PLAYER_COMMAND', command: 'seekToSec', value: 123, requestId: 1 });
+  assert.equal(trackEl.currentTime, 123);
+  assert.equal(adEl.currentTime, 5);
+  assert.equal(h.wrapperEvents.length, 0);
+
+  // Seek outside trackEl.seekable falls back cleanly to visible progressWrapper
+  h.winObj.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
+  h.sendBridgeMessage({ type: 'PLAYER_COMMAND', command: 'seekToSec', value: 280, requestId: 2 });
+  assert.equal(trackEl.currentTime, 123);
+  assert.equal(h.wrapperEvents[0]?.type, 'mousedown');
+  assert.equal(Math.round(h.wrapperEvents[0]?.clientX), Math.round((280 / 300) * 1000));
+});
+
+test('popup custom pointer seek bar sends exact seekToSec and releases lock once caught up', async () => {
+  const timers = createTimerHarness();
+  const windowListeners = new Map();
+  const sentMessages = [];
+
+  const makeSocial = (clsA, clsB) => createFakeElement('button', {
+    queryMap: { [clsA]: createFakeElement('svg'), [clsB]: createFakeElement('svg') }
+  });
+
+  const progressRange = createFakeElement('div', {
+    id: 'progress-range',
+    rect: { left: 10, top: 0, width: 200, height: 16 }
+  });
+
+  const elementsById = {
+    toggle: createFakeElement('input', { id: 'toggle', type: 'checkbox' }),
+    'status-card': createFakeElement('div'),
+    'status-text': createFakeElement('span'),
+    'tabs-bar': createFakeElement('div'),
+    'empty-state': createFakeElement('div'),
+    'empty-message': createFakeElement('p'),
+    'resume-card': createFakeElement('div'),
+    'resume-title': createFakeElement('div'),
+    'resume-time': createFakeElement('div'),
+    'resume-btn': createFakeElement('button'),
+    'clear-resume-btn': createFakeElement('button'),
+    'open-sc-btn': createFakeElement('button'),
+    'player-content': createFakeElement('div'),
+    artwork: createFakeElement('img'),
+    'artwork-fallback': createFakeElement('div'),
+    'track-title': createFakeElement('div'),
+    'track-title-marquee': createFakeElement('span'),
+    'track-title-text': createFakeElement('span'),
+    'track-title-clone': createFakeElement('span'),
+    'track-artist': createFakeElement('div'),
+    'focus-tab-btn': createFakeElement('button'),
+    'progress-range': progressRange,
+    'time-passed': createFakeElement('span'),
+    'time-duration': createFakeElement('span'),
+    'btn-shuffle': createFakeElement('button'),
+    'btn-prev': createFakeElement('button'),
+    'btn-back10': createFakeElement('button'),
+    'btn-play': createFakeElement('button'),
+    'icon-play': createFakeElement('svg'),
+    'icon-pause': createFakeElement('svg'),
+    'btn-fwd10': createFakeElement('button'),
+    'btn-next': createFakeElement('button'),
+    'btn-repeat': createFakeElement('button'),
+    'repeat-badge': createFakeElement('span'),
+    'btn-mute': createFakeElement('button'),
+    'icon-vol': createFakeElement('svg'),
+    'icon-muted': createFakeElement('svg'),
+    'volume-range': createFakeElement('input', { id: 'volume-range', value: '100' }),
+    'volume-value': createFakeElement('span'),
+    'btn-like': makeSocial('.icon-heart-outline', '.icon-heart-solid'),
+    'like-text': createFakeElement('span'),
+    'btn-follow': makeSocial('.icon-follow-add', '.icon-follow-check'),
+    'follow-text': createFakeElement('span'),
+    'btn-copy': makeSocial('.icon-copy-link', '.icon-copy-done'),
+    'copy-text': createFakeElement('span', { textContent: 'Copy link' }),
+    'btn-download': createFakeElement('button'),
+    'download-fill': createFakeElement('div'),
+    'download-text': createFakeElement('span', { textContent: 'Download track' }),
+    'lan-card': createFakeElement('section'),
+    'lan-status': createFakeElement('span'),
+    'lan-toggle': createFakeElement('input', { id: 'lan-toggle', type: 'checkbox' }),
+    'lan-body': createFakeElement('div'),
+    'lan-pairing': createFakeElement('div'),
+    'lan-qr-svg': createFakeElement('svg'),
+    'lan-pin': createFakeElement('span'),
+    'lan-url-btn': createFakeElement('button'),
+    'lan-url-text': createFakeElement('span'),
+    'lan-devices': createFakeElement('div'),
+    'lan-devices-title': createFakeElement('span'),
+    'lan-devices-list': createFakeElement('div'),
+    'lan-forget-btn': createFakeElement('button'),
+    'lan-offline': createFakeElement('div'),
+    'lan-offline-text': createFakeElement('p'),
+    'lan-copy-setup-btn': createFakeElement('button'),
+    'lan-retry-btn': createFakeElement('button')
+  };
+
+  let mockState = {
+    hasTrack: true,
+    isPlaying: true,
+    title: 'Mix',
+    artist: 'DJ',
+    trackUrl: 'https://soundcloud.com/dj/mix',
+    currentTimeSec: 20,
+    durationSec: 400,
+    currentTimeText: '0:20',
+    durationText: '6:40',
+    repeat: 'none',
+    muted: false,
+    volume: 1
+  };
+
+  const popupContext = {
+    document: {
+      getElementById: (id) => elementsById[id],
+      createElement: (tag) => createFakeElement(tag),
+      addEventListener() {}
+    },
+    window: {
+      close() {},
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      }
+    },
+    navigator: { clipboard: { async writeText() {} } },
+    chrome: {
+      storage: { local: { async get() { return { enabled: true, lastPlayed: null }; }, async set() {} } },
+      tabs: {
+        async query() { return [{ id: 1, windowId: 1, audible: true, active: true, title: 'Mix' }]; },
+        async sendMessage(tabId, msg) {
+          sentMessages.push(msg);
+          return { ok: true, state: { ...mockState } };
+        }
+      },
+      windows: { async update() {} }
+    },
+    URL,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    requestAnimationFrame: (fn) => fn()
+  };
+
+  vm.runInNewContext(POPUP_SRC, popupContext);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Drag from 25% (clientX=60) to 50% (clientX=110) and release -> sends exact seekToSec: 200
+  progressRange.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 60 });
+  assert.equal(elementsById['time-passed'].textContent, '1:40');
+  progressRange.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 110 });
+  assert.equal(elementsById['time-passed'].textContent, '3:20');
+  progressRange.dispatchEvent({ type: 'pointerup', pointerId: 1, clientX: 110 });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const seekCmd = sentMessages.find((m) => m?.type === 'PLAYER_COMMAND');
+  assert.equal(seekCmd.command, 'seekToSec');
+  assert.equal(seekCmd.value, 200);
+
+  // Stale response (20s) keeps locked display at 3:20
+  assert.equal(elementsById['time-passed'].textContent, '3:20');
+
+  // Once SoundCloud reports 201s (within 2s of 200s), smart lock releases immediately and updates UI
+  mockState = { ...mockState, currentTimeSec: 201, currentTimeText: '3:21' };
+  await popupContext.refreshState();
+  assert.equal(elementsById['time-passed'].textContent, '3:21');
 });
