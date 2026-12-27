@@ -42,6 +42,17 @@
     );
   }
 
+  function sendHasQueue(hasQueue) {
+    window.postMessage(
+      {
+        source: MSG_SOURCE,
+        type: 'SET_HAS_QUEUE',
+        hasQueue: Boolean(hasQueue)
+      },
+      '*'
+    );
+  }
+
   function requestMainWorld(type, extra = {}) {
     const requestId = nextReqId++;
     return new Promise((resolve) => {
@@ -137,6 +148,18 @@
       return;
     }
 
+    if (type === 'QUEUE_ADVANCE') {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'QUEUE_ADVANCE',
+          finishedTrackUrl: event.data.finishedTrackUrl || ''
+        }).catch?.(() => {});
+      } catch {
+        // Ignore if extension context was invalidated
+      }
+      return;
+    }
+
     if (type === 'MAIN_READY') {
       init();
     }
@@ -167,6 +190,13 @@
           allowHidden: Boolean(message.allowHidden)
         });
         sendResponse({ ok: true, state });
+      } else if (message?.type === 'SEARCH_TRACKS') {
+        const result = await requestMainWorld('SEARCH_TRACKS', {
+          query: message.query || '',
+          offset: message.offset ?? 0,
+          limit: message.limit ?? 20
+        });
+        sendResponse({ ok: true, result });
       } else {
         sendResponse({ ok: false });
       }
@@ -181,10 +211,12 @@
         enabled = true,
         savedProgress = {},
         lastPlayed = null,
-        pendingResume = null
-      } = await chrome.storage.local.get(['enabled', 'savedProgress', 'lastPlayed', 'pendingResume']);
+        pendingResume = null,
+        remoteQueue = []
+      } = await chrome.storage.local.get(['enabled', 'savedProgress', 'lastPlayed', 'pendingResume', 'remoteQueue']);
       sendEnabledState(enabled);
       sendProgressData(savedProgress, lastPlayed);
+      sendHasQueue(Array.isArray(remoteQueue) && remoteQueue.length > 0);
       if (pendingResume) {
         sendPendingResume(pendingResume);
       }
@@ -212,6 +244,9 @@
     }
     if (changes.pendingResume) {
       sendPendingResume(changes.pendingResume.newValue || null);
+    }
+    if (changes.remoteQueue) {
+      sendHasQueue(Array.isArray(changes.remoteQueue.newValue) && changes.remoteQueue.newValue.length > 0);
     }
   });
 

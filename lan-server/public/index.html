@@ -64,16 +64,27 @@
     <section class="remote-view hidden" id="remote-view">
       <form class="play-url-form" id="play-url-form">
         <input
-          type="url"
+          type="search"
           id="play-url-input"
           class="play-url-input"
-          placeholder="Paste SoundCloud link to play..."
-          aria-label="SoundCloud link"
+          placeholder="Search SoundCloud or paste link..."
+          aria-label="Search SoundCloud or paste SoundCloud link"
+          autocomplete="off"
+          enterkeyhint="search"
           required
         />
-        <button type="submit" class="btn-accent play-url-btn" id="play-url-btn">Play</button>
+        <button type="submit" class="btn-accent play-url-btn" id="play-url-btn">Go</button>
       </form>
-      <p class="play-url-error hidden" id="play-url-error">Enter a valid soundcloud.com link.</p>
+      <p class="play-url-error hidden" id="play-url-error">Enter a search query or soundcloud.com link.</p>
+
+      <div class="card search-card hidden" id="search-card" aria-live="polite">
+        <div class="search-header">
+          <span class="search-status" id="search-status">Search results</span>
+          <button type="button" class="search-close-btn" id="search-close-btn" aria-label="Close search results">Close</button>
+        </div>
+        <div class="search-results-list" id="search-results-list"></div>
+        <button type="button" class="btn-secondary-full search-load-more hidden" id="search-load-more">Load more</button>
+      </div>
 
       <div class="tabs-bar hidden" id="tabs-bar" role="tablist" aria-label="SoundCloud tabs"></div>
 
@@ -239,6 +250,14 @@
             </button>
           </div>
         </div>
+      </div>
+
+      <div class="card queue-card hidden" id="queue-card" aria-label="Up Next queue">
+        <div class="queue-header">
+          <span class="queue-title" id="queue-title">Up Next</span>
+          <button type="button" class="search-close-btn" id="queue-clear-btn" aria-label="Clear queue">Clear</button>
+        </div>
+        <div class="queue-list" id="queue-list"></div>
       </div>
     </section>
   </main>

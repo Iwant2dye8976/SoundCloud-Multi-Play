@@ -13,7 +13,7 @@ Tiện ích mở rộng Chrome (Manifest V3) giúp SoundCloud tiếp tục phát
 - **Like & Follow** — Nhấn thích bài hát đang phát hoặc theo dõi nghệ sĩ trực tiếp trong popup.
 - **Tải bài hát đang phát** — Tải về bài hát đang phát (định dạng `.m4a` AAC hoặc `.mp3` khi SoundCloud cung cấp) với thanh tiến trình trực tiếp, tự thử lại khi timeout và hỗ trợ nhấn để hủy tải.
 - **Lưu & tiếp tục tiến trình** — Tự động lưu vị trí đang nghe cho bài hát gần nhất, đặt lại thời gian phát khi bạn nghe bài mới, chuyển bài tiếp theo hoặc nghe hết bài, kèm thẻ Tiếp tục (Resume) trong popup.
-- **Điều khiển từ điện thoại qua mạng LAN** — Điều khiển phát/tạm dừng, tua, âm lượng, trộn bài/lặp lại, Like/Follow/Copy link và chuyển tab SoundCloud từ điện thoại cùng mạng Wi-Fi/LAN thông qua máy chủ Node.js nhẹ (không phụ thuộc thư viện ngoài) kèm mã PIN và mã QR ghép nối.
+- **Điều khiển từ điện thoại qua mạng LAN** — Điều khiển phát/tạm dừng, tua, âm lượng, trộn bài/lặp lại, Like/Follow/Copy link, tìm kiếm SoundCloud (hoặc dán liên kết để phát), thêm bài vào hàng đợi (**Up Next**) và chuyển tab SoundCloud từ điện thoại cùng mạng Wi-Fi/LAN thông qua máy chủ Node.js nhẹ (không phụ thuộc thư viện ngoài) kèm mã PIN và mã QR ghép nối.
 
 ## Điều khiển qua mạng LAN
 

@@ -10,6 +10,7 @@ const COMMAND_MAP = {
 const LAN_DEFAULT_PORT = 3847;
 const LAN_ALARM_NAME = 'lan-keepalive';
 const NATIVE_HOST_NAME = 'com.soundcloud.multiplay.lan';
+const MAX_QUEUE_SIZE = 100;
 
 let lanWs = null;
 let lanServerInfo = null;
@@ -21,6 +22,13 @@ let lanSelectedTabId = null;
 let nativePort = null;
 let nativeError = '';
 let nativeAttempted = false;
+let queueLock = Promise.resolve();
+
+function withQueueLock(fn) {
+  const next = queueLock.then(fn, fn);
+  queueLock = next.catch(() => {});
+  return next;
+}
 
 async function syncActionBadge() {
   try {
@@ -111,44 +119,108 @@ function startLanStatePolling() {
   }, 500);
 }
 
-async function pushPlayerState() {
+async function getRemoteQueue() {
+  try {
+    const { remoteQueue = [] } = await chrome.storage.local.get('remoteQueue');
+    return Array.isArray(remoteQueue) ? remoteQueue : [];
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeQueueItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  let parsed;
+  try {
+    parsed = new URL(String(raw.url || '').trim());
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/i.test(parsed.protocol) || !/(^|\.)soundcloud\.com$/i.test(parsed.hostname)) {
+    return null;
+  }
+  const kind = raw.kind === 'playlist' || raw.kind === 'user' ? raw.kind : 'track';
+  const artworkUrl = typeof raw.artworkUrl === 'string' && /^https?:\/\//i.test(raw.artworkUrl)
+    ? raw.artworkUrl.slice(0, 500)
+    : '';
+  const itemId = globalThis.crypto?.randomUUID?.() || `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    id: itemId,
+    kind,
+    title: String(raw.title || 'SoundCloud Track').trim().slice(0, 140),
+    subtitle: String(raw.subtitle || 'SoundCloud').trim().slice(0, 100),
+    url: parsed.href,
+    artworkUrl,
+    durationSec: Math.max(0, Math.round(Number(raw.durationSec) || 0)),
+    trackCount: Math.max(0, Math.floor(Number(raw.trackCount) || 0)),
+    isAlbum: Boolean(raw.isAlbum)
+  };
+}
+
+async function advanceRemoteQueue() {
+  const nextItem = await withQueueLock(async () => {
+    const { remoteQueue = [], lastQueueAdvanceAt = 0 } = await chrome.storage.local.get([
+      'remoteQueue',
+      'lastQueueAdvanceAt'
+    ]);
+    const list = Array.isArray(remoteQueue) ? remoteQueue : [];
+    if (list.length === 0) return null;
+    const now = Date.now();
+    if (now - Number(lastQueueAdvanceAt || 0) < 2500) return 'throttled';
+    const [head, ...rest] = list;
+    await chrome.storage.local.set({ remoteQueue: rest, lastQueueAdvanceAt: now });
+    return head;
+  });
+  if (!nextItem) return false;
+  if (nextItem === 'throttled') return true;
+  await playUrlOnSoundCloud(nextItem.url, 0, true);
+  return true;
+}
+
+async function pushPlayerState(overrideChosen = null, overrideState = null) {
   if (!lanWs || lanWs.readyState !== 1) return;
   try {
-    const [{ lastPlayed = null }, { tabs, chosen }] = await Promise.all([
-      chrome.storage.local.get('lastPlayed'),
+    const [{ lastPlayed = null, remoteQueue = [] }, { tabs, chosen }] = await Promise.all([
+      chrome.storage.local.get(['lastPlayed', 'remoteQueue']),
       pickLanTargetAndTabs()
     ]);
-    if (!chosen) {
+    const queue = Array.isArray(remoteQueue) ? remoteQueue : [];
+    const target = overrideChosen || chosen;
+    if (!target) {
       sendLanJson({
         type: 'STATE_UPDATE',
         selectedTabId: null,
         tabs: [],
         state: null,
-        lastPlayed
+        lastPlayed,
+        queue
       });
       return;
     }
 
-    let chosenState = null;
-    try {
-      const resp = await chrome.tabs.sendMessage(chosen.id, { type: 'GET_PLAYER_STATE' });
-      chosenState = resp?.state || null;
-    } catch {
-      chosenState = null;
+    let chosenState = overrideState;
+    if (!chosenState) {
+      try {
+        const resp = await chrome.tabs.sendMessage(target.id, { type: 'GET_PLAYER_STATE' });
+        chosenState = resp?.state || null;
+      } catch {
+        chosenState = null;
+      }
     }
 
     const tabSummaries = tabs.map((tab, index) => ({
       id: tab.id,
-      audible: Boolean(tab.audible || (tab.id === chosen.id && chosenState?.isPlaying)),
-      label: formatTabLabel(tab, tab.id === chosen.id ? chosenState : null, index)
+      audible: Boolean(tab.audible || (tab.id === target.id && chosenState?.isPlaying)),
+      label: formatTabLabel(tab, tab.id === target.id ? chosenState : null, index)
     }));
 
     sendLanJson({
       type: 'STATE_UPDATE',
-      selectedTabId: chosen.id,
+      selectedTabId: target.id,
       tabs: tabSummaries,
       state: chosenState,
-      lastPlayed
+      lastPlayed,
+      queue
     });
   } catch {
     // Ignore transient tab query errors
@@ -301,6 +373,113 @@ async function handleLanMessage(msg) {
     return;
   }
 
+  if (msg.type === 'QUEUE_ADD') {
+    const item = sanitizeQueueItem(msg.item);
+    if (!item) return;
+    await withQueueLock(async () => {
+      const queue = await getRemoteQueue();
+      const normUrl = normalizeTrackUrl(item.url);
+      if (!queue.some((q) => normalizeTrackUrl(q.url) === normUrl)) {
+        const nextQueue = [...queue, item].slice(-MAX_QUEUE_SIZE);
+        await chrome.storage.local.set({ remoteQueue: nextQueue });
+      }
+    });
+    await pushPlayerState();
+    return;
+  }
+
+  if (msg.type === 'QUEUE_REMOVE' && msg.id) {
+    const targetId = String(msg.id);
+    await withQueueLock(async () => {
+      const queue = await getRemoteQueue();
+      const nextQueue = queue.filter((q) => q.id !== targetId);
+      await chrome.storage.local.set({ remoteQueue: nextQueue });
+    });
+    await pushPlayerState();
+    return;
+  }
+
+  if (msg.type === 'QUEUE_CLEAR') {
+    await withQueueLock(async () => {
+      await chrome.storage.local.set({ remoteQueue: [] });
+    });
+    await pushPlayerState();
+    return;
+  }
+
+  if (msg.type === 'QUEUE_PLAY_NOW' && msg.id) {
+    const targetId = String(msg.id);
+    const item = await withQueueLock(async () => {
+      const queue = await getRemoteQueue();
+      const idx = queue.findIndex((q) => q.id === targetId);
+      if (idx === -1) return null;
+      const chosenItem = queue[idx];
+      const nextQueue = queue.filter((_, i) => i !== idx);
+      await chrome.storage.local.set({ remoteQueue: nextQueue });
+      return chosenItem;
+    });
+    if (!item) return;
+    await playUrlOnSoundCloud(item.url, 0, true);
+    return;
+  }
+
+  if (msg.type === 'SEARCH') {
+    const requestId = String(msg.requestId || '').slice(0, 64);
+    const query = String(msg.query || '').trim().slice(0, 160);
+    const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(msg.limit) || 20)));
+    const { chosen } = await pickLanTargetAndTabs();
+    if (!chosen) {
+      sendLanJson({
+        type: 'SEARCH_RESULTS',
+        requestId,
+        query,
+        offset,
+        ok: false,
+        items: [],
+        hasMore: false,
+        totalResults: 0,
+        error: 'Open a SoundCloud tab on PC to search.'
+      });
+      return;
+    }
+    try {
+      const resp = await chrome.tabs.sendMessage(chosen.id, {
+        type: 'SEARCH_TRACKS',
+        query,
+        offset,
+        limit
+      });
+      const result = resp?.result || {
+        ok: false,
+        query,
+        offset,
+        items: [],
+        hasMore: false,
+        totalResults: 0,
+        error: 'Search unavailable — refresh SoundCloud tab.'
+      };
+      sendLanJson({
+        type: 'SEARCH_RESULTS',
+        requestId,
+        ...result
+      });
+    } catch {
+      sendLanJson({
+        type: 'SEARCH_RESULTS',
+        requestId,
+        query,
+        offset,
+        ok: false,
+        items: [],
+        hasMore: false,
+        totalResults: 0,
+        error: 'Refresh the SoundCloud tab to enable search.'
+      });
+    }
+    return;
+  }
+
   if (msg.type === 'RESUME_LAST_PLAYED') {
     const { lastPlayed = null } = await chrome.storage.local.get('lastPlayed');
     if (lastPlayed?.trackUrl) {
@@ -316,6 +495,10 @@ async function handleLanMessage(msg) {
   }
 
   if (msg.type === 'PLAYER_COMMAND' && msg.command) {
+    if (msg.command === 'next') {
+      const advanced = await advanceRemoteQueue();
+      if (advanced) return;
+    }
     const { chosen } = await pickLanTargetAndTabs();
     if (!chosen) return;
     try {
@@ -325,17 +508,7 @@ async function handleLanMessage(msg) {
         value: msg.value
       });
       if (resp?.state) {
-        const tabs = await chrome.tabs.query({ url: '*://*.soundcloud.com/*' });
-        sendLanJson({
-          type: 'STATE_UPDATE',
-          selectedTabId: chosen.id,
-          tabs: (tabs || []).map((t, i) => ({
-            id: t.id,
-            audible: Boolean(t.audible || (t.id === chosen.id && resp.state.isPlaying)),
-            label: formatTabLabel(t, t.id === chosen.id ? resp.state : null, i)
-          })),
-          state: resp.state
-        });
+        await pushPlayerState(chosen, resp.state);
       }
     } catch {
       // Ignore if content script is not ready
@@ -535,6 +708,19 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
 });
 
 chrome.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'QUEUE_ADVANCE') {
+    (async () => {
+      const { chosen } = await pickLanTargetAndTabs();
+      if (!chosen || sender?.tab?.id !== chosen.id) {
+        sendResponse({ ok: true, advanced: false });
+        return;
+      }
+      const advanced = await advanceRemoteQueue();
+      sendResponse({ ok: true, advanced });
+    })();
+    return true;
+  }
+
   if (message?.type === 'LAN_GET_STATUS') {
     (async () => {
       const { lanEnabled = false, lanPort = LAN_DEFAULT_PORT } = await chrome.storage.local.get([
@@ -604,6 +790,11 @@ chrome.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
 chrome.commands.onCommand.addListener(async (commandName) => {
   const playerCommand = COMMAND_MAP[commandName];
   if (!playerCommand) return;
+
+  if (playerCommand === 'next') {
+    const advanced = await advanceRemoteQueue();
+    if (advanced) return;
+  }
 
   const tab = await pickTargetSoundCloudTab();
   if (!tab) return;

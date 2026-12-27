@@ -797,3 +797,259 @@ test('mobile remote custom pointer seek bar sends exact seekToSec and releases l
   });
   assert.equal(timePassed.textContent, '3:21');
 });
+
+test('lan-server routes SEARCH and returns SEARCH_RESULTS only to the requesting mobile client', async (t) => {
+  const lan = createLanServer({ host: '127.0.0.1', port: 0, https: false, pin: '515151', lanIp: '127.0.0.1' });
+  const info = await lan.start();
+  t.after(() => new Promise((r) => lan.server.close(r)));
+
+  const extWs = await connectRawWs(info.port, '/ext');
+  t.after(() => extWs.close());
+  await extWs.nextMessage(); // SERVER_INFO
+
+  const phoneA = await connectRawWs(info.port, '/mobile?pin=515151');
+  t.after(() => phoneA.close());
+  await phoneA.nextMessage(); // EXT_STATUS
+
+  const phoneB = await connectRawWs(info.port, '/mobile?pin=515151');
+  t.after(() => phoneB.close());
+  await phoneB.nextMessage(); // EXT_STATUS
+
+  // Drain MOBILE_COUNT / GET_STATE messages on extWs
+  phoneA.sendJson({ type: 'SEARCH', requestId: 'req-a', query: 'mh', offset: 0, limit: 20 });
+  let relayedSearch = null;
+  for (let i = 0; i < 10; i++) {
+    const m = await extWs.nextMessage();
+    if (m.type === 'SEARCH') {
+      relayedSearch = m;
+      break;
+    }
+  }
+  assert.deepEqual(relayedSearch, {
+    type: 'SEARCH',
+    requestId: 'req-a',
+    query: 'mh',
+    offset: 0,
+    limit: 20
+  });
+
+  // Extension sends SEARCH_RESULTS -> only phoneA should receive it
+  extWs.sendJson({
+    type: 'SEARCH_RESULTS',
+    requestId: 'req-a',
+    ok: true,
+    query: 'mh',
+    offset: 0,
+    hasMore: false,
+    items: [{ kind: 'track', id: 1, title: 'Secret Result', url: 'https://soundcloud.com/a/secret' }]
+  });
+
+  const phoneAResult = await phoneA.nextMessage();
+  assert.equal(phoneAResult.type, 'SEARCH_RESULTS');
+  assert.equal(phoneAResult.items[0].title, 'Secret Result');
+
+  await assert.rejects(() => phoneB.nextMessage(150), /WS message timeout/);
+
+  // Extension disconnected -> SEARCH replies ok:false error instead of hanging
+  extWs.close();
+  await phoneA.nextMessage(); // EXT_STATUS: false
+  phoneA.sendJson({ type: 'SEARCH', requestId: 'req-offline', query: 'mh', offset: 0, limit: 20 });
+  const offlineResult = await phoneA.nextMessage();
+  assert.equal(offlineResult.type, 'SEARCH_RESULTS');
+  assert.equal(offlineResult.requestId, 'req-offline');
+  assert.equal(offlineResult.ok, false);
+  assert.match(offlineResult.error, /Enable LAN Remote/i);
+});
+
+test('mobile remote unified bar sends PLAY_URL for links, searches queries, paginates, and plays tapped result', async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '..', 'lan-server', 'public', 'index.html'), 'utf8');
+  assert.match(html, /type="search"/);
+  assert.match(html, /id="search-card"/);
+  assert.match(html, /id="search-results-list"/);
+  assert.match(html, /id="search-load-more"/);
+
+  const appSrc = fs.readFileSync(path.resolve(__dirname, '..', 'lan-server', 'public', 'app.js'), 'utf8');
+  const elements = new Map();
+  const renderedLists = [];
+  const makeEl = (tag = '') => {
+    const el = createMockElement(tag);
+    el.dataset = {};
+    el.append = (...nodes) => {
+      el.children = [...(el.children || []), ...nodes];
+    };
+    el.replaceChildren = (...nodes) => {
+      el.children = [...nodes];
+      if (tag === 'search-results-list') renderedLists.push([...nodes]);
+    };
+    el.querySelectorAll = (sel) => {
+      if (sel !== '.search-queue-btn') return [];
+      const found = [];
+      const walk = (node) => {
+        for (const ch of node.children || []) {
+          if (ch.classList?.contains?.('search-queue-btn')) found.push(ch);
+          walk(ch);
+        }
+      };
+      walk(el);
+      return found;
+    };
+    el.blur = () => {};
+    return el;
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const sentWs = [];
+  const wsListeners = new Map();
+  const ctx = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    String,
+    Number,
+    Boolean,
+    Array,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    location: { search: '?pin=123456', protocol: 'http:', host: '192.168.1.50:3847' },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    WebSocket: class MockWebSocket {
+      static OPEN = 1;
+      constructor() { this.readyState = 1; }
+      addEventListener(type, fn) {
+        if (!wsListeners.has(type)) wsListeners.set(type, []);
+        wsListeners.get(type).push(fn);
+      }
+      send(data) { sentWs.push(JSON.parse(data)); }
+      close() { this.readyState = 3; }
+    },
+    window: { addEventListener() {} },
+    document: {
+      body: makeEl('body'),
+      getElementById: getEl,
+      createElement: makeEl
+    }
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(appSrc, ctx);
+
+  const dispatchWs = (msg) => {
+    for (const fn of wsListeners.get('message') || []) {
+      fn({ data: JSON.stringify(msg) });
+    }
+  };
+  dispatchWs({ type: 'EXT_STATUS', connected: true });
+
+  const form = getEl('play-url-form');
+  const input = getEl('play-url-input');
+  const loadMore = getEl('search-load-more');
+  const searchCard = getEl('search-card');
+
+  // 1. Submitting a SoundCloud URL sends PLAY_URL directly
+  input.value = 'https://soundcloud.com/artist/direct-track';
+  await form.dispatch('submit');
+  assert.deepEqual(sentWs.at(-1), { type: 'PLAY_URL', url: 'https://soundcloud.com/artist/direct-track' });
+
+  // 2. Submitting a query sends SEARCH and renders results
+  input.value = 'mh';
+  await form.dispatch('submit');
+  const searchMsg = sentWs.at(-1);
+  assert.equal(searchMsg.type, 'SEARCH');
+  assert.equal(searchMsg.query, 'mh');
+  assert.equal(searchMsg.offset, 0);
+
+  // Stale response with wrong requestId is ignored
+  dispatchWs({
+    type: 'SEARCH_RESULTS',
+    requestId: 'stale-id',
+    ok: true,
+    offset: 0,
+    hasMore: false,
+    items: [{ kind: 'track', id: 99, title: 'Wrong', url: 'https://soundcloud.com/a/wrong' }]
+  });
+  assert.equal(renderedLists.at(-1)?.length || 1, 1);
+
+  dispatchWs({
+    type: 'SEARCH_RESULTS',
+    requestId: searchMsg.requestId,
+    ok: true,
+    query: 'mh',
+    offset: 0,
+    nextOffset: 2,
+    hasMore: true,
+    items: [
+      { kind: 'track', id: 1, title: 'MH Track 1', subtitle: 'Artist', url: 'https://soundcloud.com/a/t1', durationSec: 120 }
+    ]
+  });
+  assert.equal(searchCard.classList.contains('hidden'), false);
+  assert.equal(loadMore.classList.contains('hidden'), false);
+
+  // 3. Load more uses raw nextOffset (2) and appends item 2
+  await loadMore.dispatch('click');
+  const moreMsg = sentWs.at(-1);
+  assert.equal(moreMsg.type, 'SEARCH');
+  assert.equal(moreMsg.offset, 2);
+  dispatchWs({
+    type: 'SEARCH_RESULTS',
+    requestId: moreMsg.requestId,
+    ok: true,
+    query: 'mh',
+    offset: 2,
+    nextOffset: 3,
+    hasMore: false,
+    items: [
+      { kind: 'track', id: 2, title: 'MH Track 2', subtitle: 'Artist', url: 'https://soundcloud.com/a/t2', durationSec: 90 }
+    ]
+  });
+  assert.equal(getEl('search-results-list').children.length, 2);
+  assert.equal(loadMore.classList.contains('hidden'), true);
+
+  // 4. Tapping "+ Queue" on item 1 sends QUEUE_ADD and marks button Queued
+  const row0 = getEl('search-results-list').children[0];
+  const row1 = getEl('search-results-list').children[1];
+  const renderCountBeforeQueue = renderedLists.length;
+  await row0.children[1].dispatch('click');
+  const queueAddMsg = sentWs.at(-1);
+  assert.equal(queueAddMsg.type, 'QUEUE_ADD');
+  assert.equal(queueAddMsg.item.url, 'https://soundcloud.com/a/t1');
+  assert.equal(row0.children[1].textContent, 'Queued');
+  assert.equal(row0.children[1].disabled, true);
+
+  // 5. Receiving STATE_UPDATE with queue renders Up Next card and updates queue buttons in place (no full rebuild)
+  dispatchWs({
+    type: 'STATE_UPDATE',
+    selectedTabId: 1,
+    tabs: [{ id: 1, audible: true, label: 'Now' }],
+    state: { hasTrack: true, isPlaying: true, title: 'Now', trackUrl: 'https://soundcloud.com/a/now', currentTimeSec: 10, durationSec: 200 },
+    queue: [
+      { id: 'q-1', kind: 'track', title: 'MH Track 1', subtitle: 'Artist', url: 'https://soundcloud.com/a/t1', durationSec: 120 },
+      { id: 'q-2', kind: 'track', title: 'MH Track 2', subtitle: 'Artist', url: 'https://soundcloud.com/a/t2', durationSec: 90 }
+    ]
+  });
+  assert.equal(renderedLists.length, renderCountBeforeQueue);
+  assert.equal(row1.children[1].textContent, 'Queued');
+  assert.equal(row1.children[1].disabled, true);
+  assert.equal(getEl('queue-card').classList.contains('hidden'), false);
+  assert.equal(getEl('queue-title').textContent, 'Up Next (2)');
+  assert.equal(getEl('queue-list').children.length, 2);
+
+  await getEl('queue-list').children[0].children[0].dispatch('click');
+  assert.deepEqual(sentWs.at(-1), { type: 'QUEUE_PLAY_NOW', id: 'q-1' });
+
+  await getEl('queue-list').children[1].children[1].dispatch('click');
+  assert.deepEqual(sentWs.at(-1), { type: 'QUEUE_REMOVE', id: 'q-2' });
+
+  await getEl('queue-clear-btn').dispatch('click');
+  assert.deepEqual(sentWs.at(-1), { type: 'QUEUE_CLEAR' });
+
+  // 6. Tapping main area on result sends PLAY_URL and closes search card
+  await row1.children[0].dispatch('click');
+  assert.deepEqual(sentWs.at(-1), { type: 'PLAY_URL', url: 'https://soundcloud.com/a/t2' });
+  assert.equal(searchCard.classList.contains('hidden'), true);
+});

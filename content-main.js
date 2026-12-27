@@ -6,6 +6,13 @@
   const TRINITY_PUB_RE = /\/tpub\/publish\b/i;
   let enabled = true;
   let capturedClientId = '';
+  let capturedAuthHeader = '';
+  const capturedApiParams = {
+    sc_a_id: '',
+    user_id: '',
+    app_version: '',
+    app_locale: ''
+  };
   let downloadSeq = 0;
   let downloadResetTimer = null;
   let activeDownloadAbort = null;
@@ -22,6 +29,9 @@
   let manualSeekTrackUrl = '';
   let lastKnownTrackUrl = '';
   let lastKnownTimeSec = 0;
+  let hasRemoteQueue = false;
+  let lastQueueAdvanceTrackUrl = '';
+  const queueEndedBoundEls = new WeakSet();
   let pendingResume = null;
   let pendingSeekTargetSec = 0;
   let pendingSeekUntil = 0;
@@ -103,16 +113,71 @@
     }
   }
 
+  function isSoundCloudHost(hostname) {
+    return Boolean(hostname && /(^|\.)soundcloud\.com$/i.test(String(hostname)));
+  }
+
   function captureClientIdFromUrl(url) {
-    if (!url || !String(url).includes('client_id=')) return;
+    if (!url) return;
+    const raw = String(url);
+    if (
+      !raw.includes('client_id=') &&
+      !raw.includes('sc_a_id=') &&
+      !raw.includes('user_id=') &&
+      !raw.includes('app_version=') &&
+      !raw.includes('app_locale=')
+    ) {
+      return;
+    }
     try {
-      const parsed = new URL(String(url), location.origin);
-      if (!parsed.hostname.endsWith('soundcloud.com')) return;
+      const parsed = new URL(raw, location.origin);
+      if (!isSoundCloudHost(parsed.hostname)) return;
       const cid = parsed.searchParams.get('client_id');
       if (cid) capturedClientId = cid;
+      for (const key of Object.keys(capturedApiParams)) {
+        const val = parsed.searchParams.get(key);
+        if (val) capturedApiParams[key] = val;
+      }
     } catch {
       // Ignore malformed URLs
     }
+  }
+
+  function captureAuthHeaderValue(url, value) {
+    if (!value || !/^OAuth\s+\S+/i.test(String(value).trim())) return;
+    try {
+      const parsed = new URL(String(url), location.origin);
+      if (!isSoundCloudHost(parsed.hostname)) return;
+      capturedAuthHeader = String(value).trim();
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+
+  function extractAuthFromHeaders(headers) {
+    if (!headers) return '';
+    if (typeof headers.get === 'function') {
+      return headers.get('authorization') || headers.get('Authorization') || '';
+    }
+    if (Array.isArray(headers)) {
+      for (const entry of headers) {
+        if (Array.isArray(entry) && String(entry[0] || '').toLowerCase() === 'authorization') {
+          return String(entry[1] || '');
+        }
+      }
+      return '';
+    }
+    if (typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) {
+        if (String(k).toLowerCase() === 'authorization') return String(v || '');
+      }
+    }
+    return '';
+  }
+
+  function captureAuthFromFetch(url, input, init) {
+    const auth = extractAuthFromHeaders(init?.headers) || extractAuthFromHeaders(input?.headers);
+    if (auth) captureAuthHeaderValue(url, auth);
   }
 
   function findClientId() {
@@ -129,6 +194,50 @@
       // Ignore performance API errors
     }
     return '';
+  }
+
+  function findSearchParams() {
+    const hasAll = () =>
+      Boolean(
+        capturedClientId &&
+        capturedApiParams.sc_a_id &&
+        capturedApiParams.user_id &&
+        capturedApiParams.app_version
+      );
+    if (!hasAll()) {
+      try {
+        const entries = performance.getEntriesByType('resource');
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const name = entries[i]?.name || '';
+          if (name.includes('soundcloud.com')) {
+            captureClientIdFromUrl(name);
+            if (hasAll()) break;
+          }
+        }
+      } catch {
+        // Ignore performance API errors
+      }
+    }
+    let auth = capturedAuthHeader;
+    if (!auth) {
+      try {
+        const match = String(document.cookie || '').match(/(?:^|;\s*)oauth_token=([^;]+)/);
+        if (match && match[1]) {
+          const token = decodeURIComponent(match[1]).trim();
+          if (token) auth = `OAuth ${token}`;
+        }
+      } catch {
+        // Ignore cookie access errors
+      }
+    }
+    return {
+      clientId: capturedClientId,
+      sc_a_id: capturedApiParams.sc_a_id,
+      user_id: capturedApiParams.user_id,
+      app_version: capturedApiParams.app_version,
+      app_locale: capturedApiParams.app_locale || String(navigator?.language || 'en').split('-')[0] || 'en',
+      authHeader: auth
+    };
   }
 
   function isTrinityStopPayload(raw) {
@@ -234,6 +343,7 @@
   // 2. Stub tpub/publish and passively capture client_id from API requests
   const origXHROpen = XMLHttpRequest.prototype.open;
   const origXHRSend = XMLHttpRequest.prototype.send;
+  const origXHRSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
   const xhrUrlMap = new WeakMap();
 
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -242,6 +352,16 @@
     captureClientIdFromUrl(urlStr);
     return origXHROpen.apply(this, arguments);
   };
+
+  if (typeof origXHRSetRequestHeader === 'function') {
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      if (String(name || '').toLowerCase() === 'authorization') {
+        const url = xhrUrlMap.get(this);
+        if (url) captureAuthHeaderValue(url, value);
+      }
+      return origXHRSetRequestHeader.apply(this, arguments);
+    };
+  }
 
   XMLHttpRequest.prototype.send = function () {
     const url = xhrUrlMap.get(this);
@@ -269,6 +389,7 @@
     window.fetch = function (input, init) {
       const url = typeof input === 'string' ? input : input?.url || '';
       captureClientIdFromUrl(url);
+      captureAuthFromFetch(url, input, init);
       if (enabled && TRINITY_PUB_RE.test(url)) {
         return Promise.resolve(
           new Response('{}', {
@@ -427,8 +548,40 @@
     };
   }
 
+  function notifyQueueAdvance(force = false) {
+    if (!hasRemoteQueue) return;
+    const state = getPlayerState();
+    if (state.repeat === 'one') return;
+    const cleanUrl = normalizeTrackUrl(state.trackUrl || lastKnownTrackUrl);
+    if (!cleanUrl) return;
+    if (lastQueueAdvanceTrackUrl === cleanUrl) return;
+    if (!force) {
+      if (!state.hasTrack || !state.isPlaying || !(state.durationSec > 5)) return;
+      if (state.currentTimeSec < state.durationSec - 1.5) return;
+    }
+    lastQueueAdvanceTrackUrl = cleanUrl;
+    window.postMessage(
+      {
+        source: MSG_SOURCE,
+        type: 'QUEUE_ADVANCE',
+        finishedTrackUrl: cleanUrl
+      },
+      '*'
+    );
+  }
+
   function rememberMediaElement(el) {
     if (!el || typeof el !== 'object' || typeof el.currentTime !== 'number') return;
+    if (typeof el.addEventListener === 'function' && !queueEndedBoundEls.has(el)) {
+      queueEndedBoundEls.add(el);
+      el.addEventListener('ended', () => {
+        const state = getPlayerState();
+        const dur = Number(el.duration);
+        if (state.durationSec > 0 && Number.isFinite(dur) && Math.abs(dur - state.durationSec) <= 3) {
+          notifyQueueAdvance(true);
+        }
+      });
+    }
     const idx = trackedMediaEls.indexOf(el);
     if (idx !== -1) trackedMediaEls.splice(idx, 1);
     trackedMediaEls.unshift(el);
@@ -1201,6 +1354,7 @@
     if (cleanUrl !== lastKnownTrackUrl) {
       lastKnownTrackUrl = cleanUrl;
       lastKnownTimeSec = state.currentTimeSec;
+      lastQueueAdvanceTrackUrl = '';
       if (manualSeekTrackUrl && manualSeekTrackUrl !== cleanUrl) {
         manualSeekTrackUrl = '';
       }
@@ -1306,6 +1460,7 @@
     const nextNorm = normalizeTrackUrl(titleHref);
     if (nextNorm === lastObservedTrackUrl) return;
     lastObservedTrackUrl = nextNorm;
+    lastQueueAdvanceTrackUrl = '';
     maybeRestoreProgress();
     persistCurrentProgress();
   }
@@ -1341,6 +1496,7 @@
     maybeRestoreProgress();
     const state = getPlayerState();
     if (state.hasTrack && state.isPlaying) {
+      notifyQueueAdvance(false);
       persistCurrentProgress();
     }
   }, 1500);
@@ -1431,7 +1587,7 @@
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
-  async function fetchWithTimeoutAndRetry(url, externalSignal, timeoutMs = 15000, retries = 1) {
+  async function fetchWithTimeoutAndRetry(url, externalSignal, timeoutMs = 15000, retries = 1, fetchInit = {}) {
     let lastErr = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (externalSignal?.aborted) {
@@ -1442,7 +1598,7 @@
       externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
       const timer = setTimeout(() => ctrl.abort(new Error('Request timed out')), timeoutMs);
       try {
-        const res = await origFetch(url, { signal: ctrl.signal });
+        const res = await origFetch(url, { ...fetchInit, signal: ctrl.signal });
         if (res.status >= 500 && attempt < retries) {
           lastErr = new Error(`Server error (${res.status})`);
           continue;
@@ -1653,6 +1809,128 @@
     return { ...downloadState };
   }
 
+  function sanitizeSoundCloudResultUrl(rawUrl) {
+    if (!rawUrl) return '';
+    try {
+      const parsed = new URL(String(rawUrl));
+      if (!/^https?:$/i.test(parsed.protocol) || !isSoundCloudHost(parsed.hostname)) return '';
+      return parsed.href;
+    } catch {
+      return '';
+    }
+  }
+
+  function formatSearchResultItem(item) {
+    if (!item || typeof item !== 'object') return null;
+    const rawKind = String(item.kind || '').toLowerCase();
+    if (rawKind !== 'user' && rawKind !== 'playlist' && rawKind !== 'track') return null;
+    const url = sanitizeSoundCloudResultUrl(item.permalink_url);
+    if (!url) return null;
+
+    const isUser = rawKind === 'user';
+    const isPlaylist = rawKind === 'playlist';
+    const followers = Number(item.followers_count);
+    return {
+      kind: rawKind,
+      id: item.id ?? '',
+      title: String(isUser ? (item.username || item.full_name || 'Artist') : (item.title || (isPlaylist ? 'Playlist' : 'Untitled Track'))).slice(0, 140),
+      subtitle: isUser
+        ? (Number.isFinite(followers) ? `${followers.toLocaleString()} followers` : 'Artist')
+        : String(item.user?.username || 'SoundCloud').slice(0, 100),
+      url,
+      artworkUrl: String(isUser ? (item.avatar_url || '') : (item.artwork_url || item.user?.avatar_url || '')),
+      durationSec: isUser ? 0 : Math.max(0, Math.round((Number(item.duration) || 0) / 1000)),
+      trackCount: rawKind === 'track' ? 0 : (Number(item.track_count) || 0),
+      isAlbum: isPlaylist && Boolean(item.is_album)
+    };
+  }
+
+  async function searchSoundCloud(rawQuery, rawOffset = 0, rawLimit = 20) {
+    const query = String(rawQuery || '').trim().slice(0, 160);
+    const offset = Math.max(0, Math.floor(Number(rawOffset) || 0));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(rawLimit) || 20)));
+
+    if (!query) {
+      return { ok: false, query, offset, items: [], hasMore: false, totalResults: 0, error: 'Enter a search query.' };
+    }
+
+    const paramsInfo = findSearchParams();
+    if (!paramsInfo.clientId) {
+      return {
+        ok: false,
+        query,
+        offset,
+        items: [],
+        hasMore: false,
+        totalResults: 0,
+        error: 'Missing SoundCloud client_id — refresh or interact with the SoundCloud tab.'
+      };
+    }
+
+    const searchParams = new URLSearchParams();
+    searchParams.set('q', query);
+    if (paramsInfo.sc_a_id) searchParams.set('sc_a_id', paramsInfo.sc_a_id);
+    searchParams.set('facet', 'model');
+    if (paramsInfo.user_id) searchParams.set('user_id', paramsInfo.user_id);
+    searchParams.set('client_id', paramsInfo.clientId);
+    searchParams.set('limit', String(limit));
+    searchParams.set('offset', String(offset));
+    searchParams.set('linked_partitioning', '1');
+    if (paramsInfo.app_version) searchParams.set('app_version', paramsInfo.app_version);
+    searchParams.set('app_locale', paramsInfo.app_locale);
+
+    const searchUrl = `https://api-v2.soundcloud.com/search?${searchParams.toString()}`;
+    const baseHeaders = {
+      accept: 'application/json, text/javascript, */*; q=0.01'
+    };
+
+    try {
+      const headers = paramsInfo.authHeader
+        ? { ...baseHeaders, authorization: paramsInfo.authHeader }
+        : baseHeaders;
+      let res = await fetchWithTimeoutAndRetry(searchUrl, null, 10000, 1, { method: 'GET', headers });
+      if (res.status === 401 && paramsInfo.authHeader) {
+        // Retry once without Authorization in case the captured OAuth token expired
+        res = await fetchWithTimeoutAndRetry(searchUrl, null, 10000, 0, { method: 'GET', headers: baseHeaders });
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          query,
+          offset,
+          items: [],
+          hasMore: false,
+          totalResults: 0,
+          error: `Search failed (${res.status}).`
+        };
+      }
+      const data = await res.json();
+      const collection = Array.isArray(data?.collection) ? data.collection : [];
+      const items = collection.map(formatSearchResultItem).filter(Boolean);
+      const totalResults = Number(data?.total_results) || 0;
+      const hasMore = Boolean(data?.next_href) && collection.length > 0;
+      return {
+        ok: true,
+        query,
+        offset,
+        nextOffset: offset + collection.length,
+        items,
+        hasMore,
+        totalResults
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        query,
+        offset,
+        items: [],
+        hasMore: false,
+        totalResults: 0,
+        error: err?.message === 'Request timed out' ? 'Search timed out.' : 'Search failed.'
+      };
+    }
+  }
+
   // Bridge RPC handler (communicates with content-bridge.js)
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || event.data.source !== MSG_SOURCE) return;
@@ -1675,6 +1953,11 @@
 
     if (type === 'SET_PENDING_RESUME') {
       startPendingResume(event.data.pendingResume || null);
+      return;
+    }
+
+    if (type === 'SET_HAS_QUEUE') {
+      hasRemoteQueue = Boolean(event.data.hasQueue);
       return;
     }
 
@@ -1767,6 +2050,17 @@
         { source: MSG_SOURCE, type: 'RESPONSE', requestId, payload },
         '*'
       );
+      return;
+    }
+
+    if (type === 'SEARCH_TRACKS') {
+      (async () => {
+        const payload = await searchSoundCloud(event.data.query, event.data.offset, event.data.limit);
+        window.postMessage(
+          { source: MSG_SOURCE, type: 'RESPONSE', requestId, payload },
+          '*'
+        );
+      })();
     }
   });
 

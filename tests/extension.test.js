@@ -1519,3 +1519,557 @@ test('popup custom pointer seek bar sends exact seekToSec and releases lock once
   await popupContext.refreshState();
   assert.equal(elementsById['time-passed'].textContent, '3:21');
 });
+
+test('content-main captures live SoundCloud search params/auth, formats results, and retries without auth on 401', async () => {
+  const fetchCalls = [];
+  const postedMessages = [];
+  const windowListeners = new Map();
+  let return401WhenAuth = true;
+
+  class MockXMLHttpRequest {
+    open() {}
+    setRequestHeader() {}
+    send() {}
+  }
+
+  class MockResponse {
+    constructor(body, init = {}) {
+      this._body = body;
+      this.status = init.status ?? 200;
+      this.ok = this.status >= 200 && this.status < 300;
+    }
+    async json() { return JSON.parse(this._body); }
+    async text() { return this._body; }
+  }
+
+  const fakeFetch = async (url, init = {}) => {
+    fetchCalls.push({ url: String(url), init });
+    if (String(url).includes('/search?')) {
+      const auth = init.headers?.authorization || '';
+      if (return401WhenAuth && auth) {
+        return new MockResponse('{}', { status: 401 });
+      }
+      return new MockResponse(JSON.stringify({
+        total_results: 42,
+        next_href: 'https://api-v2.soundcloud.com/search?offset=20',
+        collection: [
+          {
+            kind: 'track',
+            id: 1,
+            title: 'Midnight Hour',
+            duration: 185000,
+            artwork_url: 'https://i1.sndcdn.com/artworks-1-large.jpg',
+            permalink_url: 'https://soundcloud.com/artist/midnight-hour',
+            user: { username: 'DJ Test' }
+          },
+          {
+            kind: 'playlist',
+            id: 2,
+            title: 'Late Night Mix',
+            is_album: true,
+            track_count: 8,
+            duration: 1200000,
+            permalink_url: 'https://soundcloud.com/artist/sets/late-night-mix',
+            user: { username: 'Curator' }
+          },
+          {
+            kind: 'user',
+            id: 3,
+            username: 'MH Official',
+            followers_count: 1500,
+            track_count: 12,
+            avatar_url: 'https://i1.sndcdn.com/avatars-3-large.jpg',
+            permalink_url: 'https://soundcloud.com/mh-official'
+          },
+          {
+            kind: 'track',
+            id: 4,
+            title: 'Bad External',
+            permalink_url: 'https://evil.example/track'
+          }
+        ]
+      }));
+    }
+    return new MockResponse('{}', { status: 200 });
+  };
+
+  const timers = createTimerHarness();
+  const windowObj = {
+    location: { origin: 'https://soundcloud.com', href: 'https://soundcloud.com/discover' },
+    fetch: fakeFetch,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    postMessage(data) {
+      postedMessages.push(data);
+    }
+  };
+  windowObj.window = windowObj;
+
+  const ctx = {
+    window: windowObj,
+    document: {
+      cookie: '',
+      readyState: 'complete',
+      visibilityState: 'visible',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {}
+    },
+    location: windowObj.location,
+    navigator: { language: 'en-US' },
+    performance: { getEntriesByType: () => [] },
+    XMLHttpRequest: MockXMLHttpRequest,
+    Storage: function Storage() {},
+    HTMLMediaElement: function HTMLMediaElement() {},
+    Response: MockResponse,
+    Headers,
+    URL,
+    URLSearchParams,
+    AbortController,
+    DOMException,
+    Event: class Event { constructor(t) { this.type = t; } },
+    ProgressEvent: class ProgressEvent { constructor(t) { this.type = t; } },
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Set,
+    Map,
+    WeakMap,
+    queueMicrotask,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval
+  };
+  ctx.Storage.prototype.setItem = () => {};
+  ctx.HTMLMediaElement.prototype.play = () => {};
+  vm.runInNewContext(CONTENT_MAIN_SRC, ctx);
+
+  const sendToMain = (data) => {
+    for (const fn of windowListeners.get('message') || []) {
+      fn({ source: windowObj, data });
+    }
+  };
+
+  // Before any client_id is captured -> returns clear error
+  sendToMain({ source: 'sc-multiplay', type: 'SEARCH_TRACKS', requestId: 10, query: 'mh' });
+  await new Promise((r) => setTimeout(r, 15));
+  const missingResp = postedMessages.find((m) => m.type === 'RESPONSE' && m.requestId === 10);
+  assert.equal(missingResp.payload.ok, false);
+  assert.match(missingResp.payload.error, /client_id/i);
+
+  // Trigger a third-party request with Authorization (must NOT be captured!)
+  await windowObj.fetch('https://example.com/api?client_id=bad&sc_a_id=bad', {
+    headers: { Authorization: 'OAuth bad-third-party' }
+  });
+
+  // Trigger a real SoundCloud API request to passively capture params + OAuth header
+  await windowObj.fetch(
+    'https://api-v2.soundcloud.com/me?client_id=cid123&sc_a_id=sca456&user_id=u789&app_version=12345&app_locale=en',
+    { headers: { Authorization: 'OAuth live-token-abc' } }
+  );
+
+  // Now search via SEARCH_TRACKS -> sends captured params + auth, gets 401, retries without auth, succeeds
+  fetchCalls.length = 0;
+  sendToMain({ source: 'sc-multiplay', type: 'SEARCH_TRACKS', requestId: 11, query: 'mh', offset: 0, limit: 20 });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const searchResp = postedMessages.find((m) => m.type === 'RESPONSE' && m.requestId === 11);
+  assert.equal(searchResp.payload.ok, true);
+  assert.equal(searchResp.payload.hasMore, true);
+  assert.equal(searchResp.payload.totalResults, 42);
+  assert.equal(searchResp.payload.nextOffset, 4); // raw collection length even with evil.example filtered out
+  assert.equal(searchResp.payload.items.length, 3); // filters out evil.example
+  assert.equal(searchResp.payload.items[0].title, 'Midnight Hour');
+  assert.equal(searchResp.payload.items[0].durationSec, 185);
+  assert.equal(searchResp.payload.items[1].isAlbum, true);
+  assert.equal(searchResp.payload.items[2].kind, 'user');
+
+  assert.equal(fetchCalls.length, 2);
+  const firstUrl = new URL(fetchCalls[0].url);
+  assert.equal(firstUrl.pathname, '/search');
+  assert.equal(firstUrl.searchParams.get('q'), 'mh');
+  assert.equal(firstUrl.searchParams.get('client_id'), 'cid123');
+  assert.equal(firstUrl.searchParams.get('sc_a_id'), 'sca456');
+  assert.equal(firstUrl.searchParams.get('user_id'), 'u789');
+  assert.equal(firstUrl.searchParams.get('facet'), 'model');
+  assert.equal(firstUrl.searchParams.get('linked_partitioning'), '1');
+  assert.equal(firstUrl.searchParams.get('app_version'), '12345');
+  assert.equal(firstUrl.searchParams.get('app_locale'), 'en');
+  assert.equal(fetchCalls[0].init.headers.authorization, 'OAuth live-token-abc');
+  assert.equal(fetchCalls[1].init.headers.authorization, undefined);
+});
+
+test('background relays LAN SEARCH to target SoundCloud tab and replies SEARCH_RESULTS', async () => {
+  const sentWs = [];
+  const wsListeners = new Map();
+  let mockTabs = [];
+  let tabSearchCalls = [];
+
+  class MockWebSocket {
+    static OPEN = 1;
+    constructor() {
+      this.readyState = 1;
+      MockWebSocket.last = this;
+    }
+    addEventListener(type, fn) {
+      if (!wsListeners.has(type)) wsListeners.set(type, new Set());
+      wsListeners.get(type).add(fn);
+    }
+    send(raw) { sentWs.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+
+  const ctx = {
+    WebSocket: MockWebSocket,
+    URL,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    chrome: {
+      storage: {
+        local: {
+          async get() { return { lanEnabled: true, lanPort: 3847 }; },
+          async set() {}
+        },
+        session: {
+          async get() { return {}; },
+          async set() {}
+        },
+        onChanged: { addListener() {} }
+      },
+      tabs: {
+        async query() { return mockTabs; },
+        async sendMessage(tabId, msg) {
+          tabSearchCalls.push({ tabId, msg });
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              query: msg.query,
+              offset: msg.offset,
+              items: [{ kind: 'track', id: 1, title: 'Found Song', url: 'https://soundcloud.com/a/found' }],
+              hasMore: false,
+              totalResults: 1
+            }
+          };
+        }
+      },
+      action: { async setBadgeBackgroundColor() {}, async setBadgeText() {} },
+      alarms: { create() {}, async clear() {}, onAlarm: { addListener() {} } },
+      runtime: {
+        id: 'test-ext',
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onMessage: { addListener() {} }
+      },
+      commands: { onCommand: { addListener() {} } }
+    }
+  };
+  vm.runInNewContext(BACKGROUND_SRC, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const dispatchWs = (msg) => {
+    for (const fn of wsListeners.get('message') || []) {
+      fn({ data: JSON.stringify(msg) });
+    }
+  };
+
+  // No open SoundCloud tab -> returns error
+  dispatchWs({ type: 'SEARCH', requestId: 'r1', query: 'mh', offset: 0, limit: 20 });
+  await new Promise((r) => setTimeout(r, 15));
+  const noTabReply = sentWs.find((m) => m.type === 'SEARCH_RESULTS' && m.requestId === 'r1');
+  assert.equal(noTabReply.ok, false);
+  assert.match(noTabReply.error, /Open a SoundCloud tab/i);
+
+  // With open tab -> forwards SEARCH_TRACKS and returns SEARCH_RESULTS
+  mockTabs = [{ id: 7, audible: true, active: true, title: 'SC' }];
+  dispatchWs({ type: 'SEARCH', requestId: 'r2', query: 'mh', offset: 0, limit: 20 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(tabSearchCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(tabSearchCalls[0])), {
+    tabId: 7,
+    msg: { type: 'SEARCH_TRACKS', query: 'mh', offset: 0, limit: 20 }
+  });
+  const okReply = sentWs.find((m) => m.type === 'SEARCH_RESULTS' && m.requestId === 'r2');
+  assert.equal(okReply.ok, true);
+  assert.equal(okReply.items[0].title, 'Found Song');
+});
+
+test('background manages remote queue add/remove/play-now/clear and advances on next or track end', async () => {
+  const sentWs = [];
+  const wsListeners = new Map();
+  const runtimeListeners = new Set();
+  const store = { lanEnabled: true, lanPort: 3847, remoteQueue: [], lastQueueAdvanceAt: 0 };
+  const tabMessages = [];
+  const mockTabs = [{ id: 9, audible: true, active: true, title: 'SC' }];
+
+  class MockWebSocket {
+    static OPEN = 1;
+    constructor() { this.readyState = 1; }
+    addEventListener(type, fn) {
+      if (!wsListeners.has(type)) wsListeners.set(type, new Set());
+      wsListeners.get(type).add(fn);
+    }
+    send(raw) { sentWs.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; }
+  }
+
+  const ctx = {
+    WebSocket: MockWebSocket,
+    URL,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    chrome: {
+      storage: {
+        local: {
+          async get(keys) {
+            if (!keys) return { ...store };
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out = {};
+            for (const k of list) if (k in store) out[k] = store[k];
+            return out;
+          },
+          async set(patch) { Object.assign(store, patch); }
+        },
+        session: { async get() { return {}; }, async set() {} },
+        onChanged: { addListener() {} }
+      },
+      tabs: {
+        async query() { return mockTabs; },
+        async sendMessage(tabId, msg) {
+          tabMessages.push({ tabId, msg });
+          return { ok: true, state: { hasTrack: true, isPlaying: true, title: 'Now' } };
+        },
+        async update() {}
+      },
+      action: { async setBadgeBackgroundColor() {}, async setBadgeText() {} },
+      alarms: { create() {}, async clear() {}, onAlarm: { addListener() {} } },
+      runtime: {
+        id: 'test-ext',
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+        onMessage: { addListener(fn) { runtimeListeners.add(fn); } }
+      },
+      commands: { onCommand: { addListener() {} } }
+    }
+  };
+  vm.runInNewContext(BACKGROUND_SRC, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const dispatchWs = (msg) => {
+    for (const fn of wsListeners.get('message') || []) fn({ data: JSON.stringify(msg) });
+  };
+
+  // Add 2 unique tracks concurrently + 1 duplicate + 1 non-SoundCloud URL
+  dispatchWs({ type: 'QUEUE_ADD', item: { title: 'One', url: 'https://soundcloud.com/a/one', kind: 'track' } });
+  dispatchWs({ type: 'QUEUE_ADD', item: { title: 'One Dup', url: 'https://www.soundcloud.com/a/one/', kind: 'track' } });
+  dispatchWs({ type: 'QUEUE_ADD', item: { title: 'Evil', url: 'https://evil.example/x', kind: 'track' } });
+  dispatchWs({ type: 'QUEUE_ADD', item: { title: 'Two', url: 'https://soundcloud.com/a/two', kind: 'track' } });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(store.remoteQueue.length, 2);
+  assert.equal(store.remoteQueue[0].title, 'One');
+  assert.equal(store.remoteQueue[1].title, 'Two');
+
+  // Pressing next pops and plays "One"
+  dispatchWs({ type: 'PLAYER_COMMAND', command: 'next' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(store.remoteQueue.length, 1);
+  assert.equal(store.remoteQueue[0].title, 'Two');
+  assert.equal(tabMessages.findLast((m) => m.msg.type === 'PLAY_ON_PAGE').msg.targetUrl, 'https://soundcloud.com/a/one');
+
+  // A different tab finishing must NOT hijack the selected tab's queue
+  store.lastQueueAdvanceAt = 0;
+  let wrongTabResp = null;
+  for (const fn of runtimeListeners) {
+    fn({ type: 'QUEUE_ADVANCE', finishedTrackUrl: 'https://soundcloud.com/a/other' }, { tab: { id: 99 } }, (r) => { wrongTabResp = r; });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(wrongTabResp?.advanced, false);
+  assert.equal(store.remoteQueue.length, 1);
+
+  // Matching tab finishing advances the queue and plays "Two"
+  store.lastQueueAdvanceAt = 0;
+  let advanceResp = null;
+  for (const fn of runtimeListeners) {
+    fn({ type: 'QUEUE_ADVANCE', finishedTrackUrl: 'https://soundcloud.com/a/one' }, { tab: { id: 9 } }, (r) => { advanceResp = r; });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(advanceResp?.advanced, true);
+  assert.equal(store.remoteQueue.length, 0);
+  assert.equal(tabMessages.findLast((m) => m.msg.type === 'PLAY_ON_PAGE').msg.targetUrl, 'https://soundcloud.com/a/two');
+});
+
+test('content-main captures XHR auth, cookie oauth_token fallback, and guards ended/repeat-one queue advance', async () => {
+  const fetchCalls = [];
+  const postedMessages = [];
+  const windowListeners = new Map();
+
+  class MockXMLHttpRequest {
+    open() {}
+    setRequestHeader() {}
+    send() {}
+  }
+
+  class MockResponse {
+    constructor(body, init = {}) {
+      this._body = body;
+      this.status = init.status ?? 200;
+      this.ok = this.status >= 200 && this.status < 300;
+    }
+    async json() { return JSON.parse(this._body); }
+  }
+
+  const fakePlayEl = createFakeElement('button', { classes: ['playControl', 'playing'] });
+  const fakeRepeatEl = createFakeElement('button', { classes: ['repeatControl'] });
+  const fakeTitleEl = createFakeElement('a', {
+    href: 'https://soundcloud.com/artist/current-track',
+    attrs: { href: 'https://soundcloud.com/artist/current-track', title: 'Current Track' }
+  });
+  const fakeProgressWrap = createFakeElement('div', {
+    attrs: { 'aria-valuenow': '199', 'aria-valuemax': '200' }
+  });
+
+  const selectors = {
+    '.playControl': fakePlayEl,
+    '.repeatControl': fakeRepeatEl,
+    '.playbackSoundBadge__titleLink': fakeTitleEl,
+    '.playbackTimeline__progressWrapper': fakeProgressWrap
+  };
+
+  class MockMediaElement {
+    constructor(duration) {
+      this.currentTime = 199;
+      this.duration = duration;
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    emit(type) {
+      for (const fn of this._listeners.get(type) || []) fn();
+    }
+    play() { return Promise.resolve(); }
+  }
+
+  const timers = createTimerHarness();
+  const docObj = {
+    cookie: 'oauth_token=cookie-token-xyz',
+    readyState: 'complete',
+    visibilityState: 'visible',
+    querySelector: (sel) => selectors[sel] || null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const windowObj = {
+    location: { origin: 'https://soundcloud.com', href: 'https://soundcloud.com/artist/current-track' },
+    fetch: async (url, init = {}) => {
+      fetchCalls.push({ url: String(url), init });
+      return new MockResponse(JSON.stringify({ collection: [], total_results: 0 }));
+    },
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener() {},
+    postMessage(data) { postedMessages.push(data); }
+  };
+  windowObj.window = windowObj;
+
+  const ctx = {
+    window: windowObj,
+    document: docObj,
+    location: windowObj.location,
+    navigator: { language: 'en-US' },
+    performance: { getEntriesByType: () => [{ name: 'https://api-v2.soundcloud.com/me?client_id=cidCookie' }] },
+    XMLHttpRequest: MockXMLHttpRequest,
+    Storage: function Storage() {},
+    HTMLMediaElement: MockMediaElement,
+    Response: MockResponse,
+    Headers,
+    URL,
+    URLSearchParams,
+    AbortController,
+    DOMException,
+    Event: class Event { constructor(t) { this.type = t; } },
+    ProgressEvent: class ProgressEvent { constructor(t) { this.type = t; } },
+    Date, Math, JSON, Object, Array, Number, String, Boolean, Set, Map, WeakMap, WeakSet,
+    queueMicrotask,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval
+  };
+  ctx.Storage.prototype.setItem = () => {};
+  vm.runInNewContext(CONTENT_MAIN_SRC, ctx);
+
+  const sendToMain = (data) => {
+    for (const fn of windowListeners.get('message') || []) fn({ source: windowObj, data });
+  };
+
+  // 1. Cookie oauth_token fallback works when no Authorization header was seen yet
+  sendToMain({ source: 'sc-multiplay', type: 'SEARCH_TRACKS', requestId: 1, query: 'test' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fetchCalls.at(-1).init.headers.authorization, 'OAuth cookie-token-xyz');
+
+  // 2. XHR setRequestHeader captures OAuth only for soundcloud.com URLs
+  const xhrBad = new ctx.XMLHttpRequest();
+  xhrBad.open('GET', 'https://other.example/api');
+  xhrBad.setRequestHeader('Authorization', 'OAuth ignored-token');
+  const xhrSc = new ctx.XMLHttpRequest();
+  xhrSc.open('GET', 'https://api-v2.soundcloud.com/tracks');
+  xhrSc.setRequestHeader('Authorization', 'OAuth xhr-token-999');
+
+  sendToMain({ source: 'sc-multiplay', type: 'SEARCH_TRACKS', requestId: 2, query: 'test2' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fetchCalls.at(-1).init.headers.authorization, 'OAuth xhr-token-999');
+
+  // 3. Queue advance ignores non-matching <audio> ended and respects Repeat One
+  sendToMain({ source: 'sc-multiplay', type: 'SET_HAS_QUEUE', hasQueue: true });
+  const staleAudio = new ctx.HTMLMediaElement(45);
+  staleAudio.play();
+  staleAudio.emit('ended');
+  assert.equal(postedMessages.some((m) => m.type === 'QUEUE_ADVANCE'), false);
+
+  const activeAudio = new ctx.HTMLMediaElement(200);
+  activeAudio.play();
+  fakeRepeatEl.classList.add('m-one');
+  activeAudio.emit('ended');
+  assert.equal(postedMessages.some((m) => m.type === 'QUEUE_ADVANCE'), false);
+
+  fakeRepeatEl.classList.remove('m-one');
+  activeAudio.emit('ended');
+  const adv = postedMessages.find((m) => m.type === 'QUEUE_ADVANCE');
+  assert.equal(adv?.finishedTrackUrl, 'https://soundcloud.com/artist/current-track');
+});

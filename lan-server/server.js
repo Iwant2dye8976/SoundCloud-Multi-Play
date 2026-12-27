@@ -293,19 +293,17 @@ function createWsClient(socket, onMessage, onClose) {
     }
   });
 
-  socket.on('close', () => {
+  const finishClose = () => {
     if (!closed) {
       closed = true;
+      socket.end();
       onClose();
     }
-  });
+  };
 
-  socket.on('error', () => {
-    if (!closed) {
-      closed = true;
-      onClose();
-    }
-  });
+  socket.on('end', finishClose);
+  socket.on('close', finishClose);
+  socket.on('error', finishClose);
 
   return client;
 }
@@ -460,6 +458,7 @@ function createLanServer(options = {}) {
   let extClient = null;
   let lastStateUpdate = null;
   const mobileClients = new Set();
+  const pendingSearchClients = new Map();
 
   function loadTrustedDevices() {
     try {
@@ -632,6 +631,13 @@ function createLanServer(options = {}) {
           if (msg?.type === 'STATE_UPDATE') {
             lastStateUpdate = msg;
             broadcastToMobile(msg);
+          } else if (msg?.type === 'SEARCH_RESULTS' && msg.requestId) {
+            const reqId = String(msg.requestId);
+            const targetClient = pendingSearchClients.get(reqId);
+            if (targetClient) {
+              pendingSearchClients.delete(reqId);
+              targetClient.sendJson(msg);
+            }
           } else if (msg?.type === 'FORGET_DEVICE' && msg.deviceId) {
             const targetId = String(msg.deviceId);
             if (trustedDevices[targetId]) {
@@ -660,6 +666,7 @@ function createLanServer(options = {}) {
         () => {
           if (extClient === client) {
             extClient = null;
+            pendingSearchClients.clear();
             broadcastToMobile({ type: 'EXT_STATUS', connected: false });
           }
         }
@@ -752,10 +759,46 @@ function createLanServer(options = {}) {
             client.close(1000);
             return;
           }
+          if (msg.type === 'SEARCH') {
+            const reqId = String(msg.requestId || '').slice(0, 64);
+            const query = typeof msg.query === 'string' ? msg.query.trim().slice(0, 160) : '';
+            if (!reqId || !query) return;
+            if (!extClient) {
+              client.sendJson({
+                type: 'SEARCH_RESULTS',
+                requestId: reqId,
+                query,
+                offset: Math.max(0, Math.floor(Number(msg.offset) || 0)),
+                ok: false,
+                items: [],
+                hasMore: false,
+                totalResults: 0,
+                error: 'Enable LAN Remote in Chrome popup'
+              });
+              return;
+            }
+            if (pendingSearchClients.size >= 100) {
+              const oldestKey = pendingSearchClients.keys().next().value;
+              pendingSearchClients.delete(oldestKey);
+            }
+            pendingSearchClients.set(reqId, client);
+            extClient.sendJson({
+              type: 'SEARCH',
+              requestId: reqId,
+              query,
+              offset: Math.max(0, Math.floor(Number(msg.offset) || 0)),
+              limit: Math.min(50, Math.max(1, Math.floor(Number(msg.limit) || 20)))
+            });
+            return;
+          }
           if (
             msg.type === 'PLAYER_COMMAND' ||
             msg.type === 'SELECT_TAB' ||
             msg.type === 'PLAY_URL' ||
+            msg.type === 'QUEUE_ADD' ||
+            msg.type === 'QUEUE_REMOVE' ||
+            msg.type === 'QUEUE_CLEAR' ||
+            msg.type === 'QUEUE_PLAY_NOW' ||
             msg.type === 'RESUME_LAST_PLAYED' ||
             msg.type === 'CLEAR_LAST_PLAYED' ||
             msg.type === 'GET_STATE'
@@ -769,6 +812,9 @@ function createLanServer(options = {}) {
         },
         () => {
           mobileClients.delete(client);
+          for (const [reqId, owner] of pendingSearchClients) {
+            if (owner === client) pendingSearchClients.delete(reqId);
+          }
           notifyExtMobileCount();
           if (client.isTrustedDevice) notifyExtServerInfo();
         }

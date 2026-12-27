@@ -18,6 +18,15 @@ const remoteViewEl = document.getElementById('remote-view');
 const playUrlFormEl = document.getElementById('play-url-form');
 const playUrlInputEl = document.getElementById('play-url-input');
 const playUrlErrorEl = document.getElementById('play-url-error');
+const searchCardEl = document.getElementById('search-card');
+const searchStatusEl = document.getElementById('search-status');
+const searchCloseBtn = document.getElementById('search-close-btn');
+const searchResultsListEl = document.getElementById('search-results-list');
+const searchLoadMoreBtn = document.getElementById('search-load-more');
+const queueCardEl = document.getElementById('queue-card');
+const queueTitleEl = document.getElementById('queue-title');
+const queueClearBtn = document.getElementById('queue-clear-btn');
+const queueListEl = document.getElementById('queue-list');
 const tabsBarEl = document.getElementById('tabs-bar');
 const emptyStateEl = document.getElementById('empty-state');
 const emptyMessageEl = document.getElementById('empty-message');
@@ -88,6 +97,15 @@ let isDraggingVolume = false;
 let volumeSendTimer = null;
 let qrStream = null;
 let qrScanTimer = null;
+let searchSeq = 0;
+let activeSearchId = '';
+let activeSearchQuery = '';
+let activeSearchOffset = 0;
+let isSearching = false;
+let searchItems = [];
+let searchTimeoutTimer = null;
+let currentQueue = [];
+let lastQueueKey = '';
 
 function setConnectionStatus(kind, text) {
   connPillEl.className = `conn-pill ${kind || ''}`.trim();
@@ -143,6 +161,318 @@ function sendWs(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   }
+}
+
+function parseSoundCloudUrl(raw) {
+  try {
+    const parsed = new URL(String(raw || '').trim());
+    if (/^https?:$/i.test(parsed.protocol) && /(^|\.)soundcloud\.com$/i.test(parsed.hostname)) {
+      return parsed;
+    }
+  } catch {
+    // Not a URL
+  }
+  return null;
+}
+
+function normalizeTrackUrl(url) {
+  const parsed = parseSoundCloudUrl(url);
+  if (!parsed) return '';
+  const host = parsed.hostname.replace(/^(www|m)\./i, '').toLowerCase();
+  const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+  return `${parsed.protocol}//${host}${path}`;
+}
+
+function isUrlInQueue(url) {
+  const norm = normalizeTrackUrl(url);
+  if (!norm) return false;
+  return currentQueue.some((q) => normalizeTrackUrl(q.url) === norm);
+}
+
+function getSearchArtworkUrl(url) {
+  if (!url) return '';
+  return String(url).replace(
+    /-(large|t50x50|t120x120|t200x200|t300x300|t500x500)(\.[a-z0-9]+)(\?.*)?$/i,
+    '-t200x200$2$3'
+  );
+}
+
+function hideSearchResults() {
+  clearTimeout(searchTimeoutTimer);
+  searchTimeoutTimer = null;
+  activeSearchId = '';
+  isSearching = false;
+  searchItems = [];
+  activeSearchQuery = '';
+  activeSearchOffset = 0;
+  searchCardEl?.classList.add('hidden');
+  searchLoadMoreBtn?.classList.add('hidden');
+  if (searchLoadMoreBtn) searchLoadMoreBtn.disabled = false;
+  searchResultsListEl?.replaceChildren();
+}
+
+function setSearchMessage(text) {
+  const empty = document.createElement('div');
+  empty.className = 'search-empty';
+  empty.textContent = text;
+  searchResultsListEl?.replaceChildren(empty);
+}
+
+function buildTrackRow(item, actionEl, onMainClick, showKindBadge = false) {
+  const row = document.createElement('div');
+  row.className = 'search-item';
+
+  const mainBtn = document.createElement('button');
+  mainBtn.type = 'button';
+  mainBtn.className = 'search-item-main';
+
+  const artWrap = document.createElement('div');
+  artWrap.className = 'search-item-art-wrap';
+  if (item.kind === 'user') artWrap.classList.add('is-user');
+
+  const artUrl = getSearchArtworkUrl(item.artworkUrl);
+  if (artUrl && /^https?:\/\//i.test(artUrl)) {
+    const img = document.createElement('img');
+    img.className = 'search-item-art';
+    img.src = artUrl;
+    img.alt = '';
+    img.loading = 'lazy';
+    artWrap.appendChild(img);
+  } else {
+    const fallback = document.createElement('span');
+    fallback.className = 'search-item-art-fallback';
+    fallback.textContent = item.kind === 'user' ? '●' : '♪';
+    artWrap.appendChild(fallback);
+  }
+
+  const meta = document.createElement('div');
+  meta.className = 'search-item-meta';
+
+  const title = document.createElement('div');
+  title.className = 'search-item-title';
+  title.textContent = item.title || 'Untitled';
+
+  const sub = document.createElement('div');
+  sub.className = 'search-item-sub';
+
+  if (showKindBadge && (item.kind === 'playlist' || item.kind === 'user')) {
+    const badge = document.createElement('span');
+    badge.className = 'search-kind-badge';
+    badge.textContent = item.kind === 'user' ? 'Artist' : (item.isAlbum ? 'Album' : 'Playlist');
+    sub.appendChild(badge);
+  }
+
+  const subText = document.createElement('span');
+  subText.className = 'search-item-sub-text';
+  subText.textContent = showKindBadge && item.kind === 'playlist' && item.trackCount > 0
+    ? `${item.subtitle || 'SoundCloud'} · ${item.trackCount} tracks`
+    : (item.subtitle || 'SoundCloud');
+  sub.appendChild(subText);
+  meta.append(title, sub);
+
+  mainBtn.append(artWrap, meta);
+
+  if (item.kind === 'track' && item.durationSec > 0) {
+    const dur = document.createElement('span');
+    dur.className = 'search-item-dur';
+    dur.textContent = formatTime(item.durationSec);
+    mainBtn.appendChild(dur);
+  }
+
+  mainBtn.addEventListener('click', onMainClick);
+  row.append(mainBtn, actionEl);
+  return row;
+}
+
+function setQueueBtnState(btn, queued) {
+  btn.textContent = queued ? 'Queued' : '+ Queue';
+  btn.disabled = queued;
+  btn.classList.toggle('queued', queued);
+  btn.setAttribute('aria-label', queued ? 'Added to queue' : 'Add to queue');
+}
+
+function createSearchItemElement(item) {
+  const queueBtn = document.createElement('button');
+  queueBtn.type = 'button';
+  queueBtn.className = 'search-queue-btn';
+  const normUrl = normalizeTrackUrl(item.url);
+  if (queueBtn.dataset) queueBtn.dataset.url = normUrl;
+  setQueueBtnState(queueBtn, isUrlInQueue(item.url));
+  queueBtn.addEventListener('click', (e) => {
+    e?.stopPropagation?.();
+    const parsed = parseSoundCloudUrl(item.url);
+    if (!parsed || isUrlInQueue(parsed.href)) return;
+    sendWs({
+      type: 'QUEUE_ADD',
+      item: {
+        kind: item.kind || 'track',
+        title: item.title || 'Untitled',
+        subtitle: item.subtitle || 'SoundCloud',
+        url: parsed.href,
+        artworkUrl: item.artworkUrl || '',
+        durationSec: Number(item.durationSec) || 0,
+        trackCount: Number(item.trackCount) || 0,
+        isAlbum: Boolean(item.isAlbum)
+      }
+    });
+    setQueueBtnState(queueBtn, true);
+  });
+
+  return buildTrackRow(
+    item,
+    queueBtn,
+    () => {
+      const parsed = parseSoundCloudUrl(item.url);
+      if (!parsed) return;
+      playUrlErrorEl?.classList.add('hidden');
+      sendWs({ type: 'PLAY_URL', url: parsed.href });
+      hideSearchResults();
+      playUrlInputEl?.blur?.();
+    },
+    true
+  );
+}
+
+function createQueueItemElement(item) {
+  const removeBtn = document.createElement('button');
+  removeBtn.type = 'button';
+  removeBtn.className = 'queue-remove-btn';
+  removeBtn.textContent = '×';
+  removeBtn.setAttribute('aria-label', 'Remove from queue');
+  removeBtn.addEventListener('click', (e) => {
+    e?.stopPropagation?.();
+    sendWs({ type: 'QUEUE_REMOVE', id: item.id });
+  });
+
+  return buildTrackRow(
+    item,
+    removeBtn,
+    () => sendWs({ type: 'QUEUE_PLAY_NOW', id: item.id }),
+    false
+  );
+}
+
+function renderQueue(queue) {
+  const list = Array.isArray(queue) ? queue : [];
+  currentQueue = list;
+  const key = list.map((q) => q.id || q.url).join('|');
+  if (key === lastQueueKey) return;
+  lastQueueKey = key;
+
+  if (list.length === 0) {
+    queueCardEl?.classList.add('hidden');
+    queueListEl?.replaceChildren();
+  } else {
+    queueCardEl?.classList.remove('hidden');
+    if (queueTitleEl) queueTitleEl.textContent = `Up Next (${list.length})`;
+    queueListEl?.replaceChildren(...list.map(createQueueItemElement));
+  }
+
+  const queueBtns = searchResultsListEl?.querySelectorAll?.('.search-queue-btn');
+  if (queueBtns) {
+    for (const btn of queueBtns) {
+      setQueueBtnState(btn, isUrlInQueue(btn.dataset?.url || ''));
+    }
+  }
+}
+
+function renderSearchResults(msg) {
+  if (!msg || String(msg.requestId || '') !== activeSearchId) return;
+  clearTimeout(searchTimeoutTimer);
+  searchTimeoutTimer = null;
+  isSearching = false;
+  if (searchLoadMoreBtn) {
+    searchLoadMoreBtn.disabled = false;
+    searchLoadMoreBtn.textContent = 'Load more';
+  }
+  searchCardEl?.classList.remove('hidden');
+
+  if (!msg.ok) {
+    searchStatusEl.textContent = `Search: "${activeSearchQuery}"`;
+    searchLoadMoreBtn?.classList.add('hidden');
+    if (searchItems.length === 0) {
+      setSearchMessage(msg.error || 'Search failed.');
+    } else {
+      searchStatusEl.textContent = msg.error || 'Could not load more results.';
+    }
+    return;
+  }
+
+  const incoming = Array.isArray(msg.items) ? msg.items.filter((it) => parseSoundCloudUrl(it?.url)) : [];
+  const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
+  if (offset === 0) {
+    searchItems = incoming;
+  } else {
+    searchItems = [...searchItems, ...incoming];
+  }
+  const nextOffset = Number(msg.nextOffset);
+  activeSearchOffset = Number.isFinite(nextOffset) && nextOffset >= 0
+    ? nextOffset
+    : offset + incoming.length;
+
+  searchStatusEl.textContent = searchItems.length > 0
+    ? `Results for "${activeSearchQuery}" (${searchItems.length})`
+    : `No results for "${activeSearchQuery}"`;
+
+  if (searchItems.length === 0) {
+    setSearchMessage('No tracks, playlists, or artists found.');
+  } else {
+    searchResultsListEl?.replaceChildren(...searchItems.map(createSearchItemElement));
+  }
+
+  searchLoadMoreBtn?.classList.toggle('hidden', !msg.hasMore);
+}
+
+function runSearch(query, offset = 0) {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) return;
+  if (!extConnected || !ws || ws.readyState !== 1) {
+    searchCardEl?.classList.remove('hidden');
+    searchStatusEl.textContent = `Search: "${cleanQuery}"`;
+    searchLoadMoreBtn?.classList.add('hidden');
+    setSearchMessage('Waiting for Chrome extension connection...');
+    return;
+  }
+
+  clearTimeout(searchTimeoutTimer);
+  const reqId = `s-${++searchSeq}-${Date.now()}`;
+  activeSearchId = reqId;
+  activeSearchQuery = cleanQuery;
+  isSearching = true;
+  if (offset === 0) {
+    searchItems = [];
+    activeSearchOffset = 0;
+    searchCardEl?.classList.remove('hidden');
+    searchStatusEl.textContent = `Searching "${cleanQuery}"...`;
+    searchLoadMoreBtn?.classList.add('hidden');
+    setSearchMessage('Searching SoundCloud...');
+  } else if (searchLoadMoreBtn) {
+    searchLoadMoreBtn.disabled = true;
+    searchLoadMoreBtn.textContent = 'Loading...';
+  }
+
+  sendWs({
+    type: 'SEARCH',
+    requestId: reqId,
+    query: cleanQuery,
+    offset,
+    limit: 20
+  });
+
+  searchTimeoutTimer = setTimeout(() => {
+    if (activeSearchId !== reqId || !isSearching) return;
+    isSearching = false;
+    if (searchLoadMoreBtn) {
+      searchLoadMoreBtn.disabled = false;
+      searchLoadMoreBtn.textContent = 'Load more';
+    }
+    if (searchItems.length === 0) {
+      searchStatusEl.textContent = `Search: "${activeSearchQuery}"`;
+      setSearchMessage('Search timed out. Try again.');
+    } else {
+      searchStatusEl.textContent = 'Could not load more results.';
+    }
+  }, 12000);
 }
 
 function sendCommand(command, value) {
@@ -496,8 +826,18 @@ function connectWebSocket(auth) {
         setConnectionStatus('connected', 'Connected to PC');
       } else {
         setConnectionStatus('waiting', 'Enable LAN Remote in Chrome popup');
+        if (isSearching) {
+          clearTimeout(searchTimeoutTimer);
+          isSearching = false;
+          if (searchItems.length === 0) setSearchMessage('Chrome extension disconnected.');
+        }
         renderState(null);
       }
+      return;
+    }
+
+    if (msg.type === 'SEARCH_RESULTS') {
+      renderSearchResults(msg);
       return;
     }
 
@@ -506,6 +846,9 @@ function connectWebSocket(auth) {
       setConnectionStatus('connected', 'Connected to PC');
       renderTabs(msg.tabs || [], msg.selectedTabId);
       renderState(msg.state || null, msg.lastPlayed || null);
+      if (Array.isArray(msg.queue)) {
+        renderQueue(msg.queue);
+      }
     }
   });
 
@@ -693,6 +1036,7 @@ btnDisconnect.addEventListener('click', () => {
   clearSavedDeviceToken();
   activePin = '';
   activeToken = '';
+  hideSearchResults();
   if (ws) {
     if (ws.readyState === 1) {
       sendWs({ type: 'UNPAIR' });
@@ -737,21 +1081,30 @@ clearResumeBtn?.addEventListener('click', () => sendWs({ type: 'CLEAR_LAST_PLAYE
 playUrlFormEl?.addEventListener('submit', (e) => {
   e.preventDefault();
   const raw = playUrlInputEl.value.trim();
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    parsed = null;
-  }
-  const isSc = parsed && /^https?:$/i.test(parsed.protocol) && /(^|\.)soundcloud\.com$/i.test(parsed.hostname);
-  if (!isSc) {
+  if (!raw) {
     playUrlErrorEl.classList.remove('hidden');
     return;
   }
   playUrlErrorEl.classList.add('hidden');
-  sendWs({ type: 'PLAY_URL', url: parsed.href });
-  playUrlInputEl.value = '';
+  const parsed = parseSoundCloudUrl(raw);
+  if (parsed) {
+    hideSearchResults();
+    sendWs({ type: 'PLAY_URL', url: parsed.href });
+    playUrlInputEl.value = '';
+    playUrlInputEl.blur();
+    return;
+  }
+  runSearch(raw, 0);
   playUrlInputEl.blur();
+});
+
+searchCloseBtn?.addEventListener('click', hideSearchResults);
+queueClearBtn?.addEventListener('click', () => {
+  sendWs({ type: 'QUEUE_CLEAR' });
+});
+searchLoadMoreBtn?.addEventListener('click', () => {
+  if (isSearching || !activeSearchQuery) return;
+  runSearch(activeSearchQuery, activeSearchOffset);
 });
 
 function getSeekRatioFromClientX(clientX) {
